@@ -11,4 +11,6 @@ trap cleanup EXIT
 for _ in {1..20}; do curl -fsS "http://127.0.0.1:$PORT/" >/tmp/offersignal-index.html 2>/dev/null && break; sleep 0.1; done
 grep -q 'Check a message' /tmp/offersignal-index.html
 curl -fsS "http://127.0.0.1:$PORT/logic.js" | grep -q 'analyzeOffer'
+curl -fsS "http://127.0.0.1:$PORT/assets/icon-192.png" -o /tmp/offersignal-icon.png
+test -s /tmp/offersignal-icon.png
 echo "Smoke test passed on http://127.0.0.1:$PORT/"

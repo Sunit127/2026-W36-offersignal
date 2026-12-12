@@ -1,1 +1,26 @@
-{"name":"OfferSignal — Job Offer Checker","short_name":"OfferSignal","description":"Private, local-first job-offer red-flag checker.","start_url":"./","display":"standalone","background_color":"#f5f3ee","theme_color":"#201a34","lang":"en"}
+{
+  "name": "OfferSignal — Job Offer Checker",
+  "short_name": "OfferSignal",
+  "description": "Private, local-first job-offer red-flag checker.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f5f3ee",
+  "theme_color": "#201a34",
+  "lang": "en",
+  "id": "./",
+  "scope": "./",
+  "icons": [
+    {
+      "src": "assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
