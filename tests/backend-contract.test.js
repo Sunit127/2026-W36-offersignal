@@ -18,8 +18,12 @@ test("team saves remain retrievable and explicitly deletable", () => {
   assert.match(index, /id="team-save-id"/);
   assert.match(index, /id="copy-team-link"/);
   assert.match(index, /id="delete-team-copy"/);
-  assert.ok(app.includes("url: `${endpoint}/${encodeURIComponent(data.id)}`"));
+  assert.ok(app.includes("url: `${teamEndpoint()}/${encodeURIComponent(id)}`"));
+  assert.match(app, /sessionStorage\.setItem\(TEAM_SAVE_KEY, JSON\.stringify\(\{ id, expiresAt \}\)\)/);
+  assert.match(app, /restoreTeamSave\(\)/);
   assert.match(app, /method: ['"]DELETE['"]/);
+  assert.match(app, /response\.status !== 204 && response\.status !== 404/);
+  assert.match(app, /typeof data\.expiresAt !== ['"]string['"]/);
 });
 
 test("raw message fields are excluded from team request", () => {

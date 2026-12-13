@@ -5,3 +5,4 @@ dist/
 *.log
 coverage/
 backend/*.sqlite
+backend/*.sqlite-*

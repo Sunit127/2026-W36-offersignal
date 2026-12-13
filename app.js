@@ -7,6 +7,7 @@ import {
 const $ = (selector) => document.querySelector(selector);
 const form = $('#offer-form');
 const STORAGE_KEY = 'offersignal-checks-v1';
+const TEAM_SAVE_KEY = 'offersignal-active-team-save-v1';
 const API_BASE = globalThis.OFFERSIGNAL_API_BASE || '';
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const NETWORK_TIMEOUT_MS = 10_000;
@@ -23,6 +24,52 @@ async function fetchWithTimeout(input, init = {}) {
   }
 }
 let teamSave = null;
+
+function teamEndpoint() {
+  return `${API_BASE.replace(/\/$/, '')}/api/v1/checks`;
+}
+
+function rememberTeamSave(id, expiresAt) {
+  teamSave = {
+    id,
+    expiresAt,
+    url: `${teamEndpoint()}/${encodeURIComponent(id)}`,
+  };
+  $('#team-save-id').textContent = id;
+  $('#team-save-expiry').textContent = `Expires ${new Date(expiresAt).toLocaleString()}`;
+  $('#team-save-result').hidden = false;
+
+  try {
+    sessionStorage.setItem(TEAM_SAVE_KEY, JSON.stringify({ id, expiresAt }));
+  } catch {
+    // The in-memory capability remains usable when tab storage is unavailable.
+  }
+}
+
+function restoreTeamSave() {
+  if (!API_BASE) {
+    clearTeamSave();
+    return;
+  }
+
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(TEAM_SAVE_KEY) || 'null');
+    if (
+      saved
+      && typeof saved.id === 'string'
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(saved.id)
+      && typeof saved.expiresAt === 'string'
+      && Date.parse(saved.expiresAt) > Date.now()
+    ) {
+      rememberTeamSave(saved.id, saved.expiresAt);
+      return;
+    }
+  } catch {
+    // Invalid or unavailable tab storage is treated as no active team save.
+  }
+
+  clearTeamSave();
+}
 
 function values() {
   const formData = new FormData(form);
@@ -109,11 +156,17 @@ function initTiltScenes(root = document) {
 function clearTeamSave() {
   teamSave = null;
   $('#team-save-id').textContent = '';
+  $('#team-save-expiry').textContent = '';
   $('#team-save-result').hidden = true;
+
+  try {
+    sessionStorage.removeItem(TEAM_SAVE_KEY);
+  } catch {
+    // Storage may be disabled; the in-memory capability was still cleared.
+  }
 }
 
 function renderResult(result) {
-  clearTeamSave();
   currentResult = result;
 
   $('#empty-output').hidden = true;
@@ -246,6 +299,10 @@ async function shareCheck() {
     return;
   }
 
+  if (teamSave && Date.parse(teamSave.expiresAt) <= Date.now()) {
+    clearTeamSave();
+  }
+
   if (teamSave) {
     showToast('Delete the existing team copy before saving again');
     return;
@@ -266,7 +323,7 @@ async function shareCheck() {
       actions,
     } = currentResult;
     const privacySafe = { label, channel, score, level, matches, actions };
-    const endpoint = `${API_BASE.replace(/\/$/, '')}/api/v1/checks`;
+    const endpoint = teamEndpoint();
     const response = await fetchWithTimeout(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -282,16 +339,13 @@ async function shareCheck() {
       !data
       || typeof data.id !== 'string'
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.id)
+      || typeof data.expiresAt !== 'string'
+      || !Number.isFinite(Date.parse(data.expiresAt))
     ) {
       throw new Error('Server returned an invalid result ID');
     }
 
-    teamSave = {
-      id: data.id,
-      url: `${endpoint}/${encodeURIComponent(data.id)}`,
-    };
-    $('#team-save-id').textContent = data.id;
-    $('#team-save-result').hidden = false;
+    rememberTeamSave(data.id, data.expiresAt);
     showToast('Saved to team vault');
   } catch (error) {
     showToast('Could not save; check remains local');
@@ -325,7 +379,6 @@ function wireUpForm() {
       $('#output').hidden = true;
       $('#empty-output').hidden = false;
       $('#form-error').hidden = true;
-      clearTeamSave();
     }, 0);
   });
 
@@ -443,11 +496,13 @@ function wireUpActions() {
     button.disabled = true;
     try {
       const response = await fetchWithTimeout(teamSave.url, { method: 'DELETE' });
-      if (response.status !== 204) {
+      if (response.status !== 204 && response.status !== 404) {
         throw new Error('Server rejected deletion');
       }
       clearTeamSave();
-      showToast('Team copy deleted');
+      showToast(response.status === 204
+        ? 'Team copy deleted'
+        : 'Team copy was already absent; local link cleared');
     } catch {
       showToast('Could not delete the team copy');
     } finally {
@@ -479,6 +534,7 @@ function bootstrap() {
   wireUpForm();
   wireUpActions();
   renderSavedChecks();
+  restoreTeamSave();
   registerServiceWorker();
 }
 
