@@ -5,6 +5,11 @@ import assert from "node:assert/strict";
 // @ts-ignore
 import { DatabaseSync } from "node:sqlite";
 import { createServerForDb, migrate, hits, MAX_TRACKED_CLIENTS, pruneRateLimitEntries } from "../src/server.ts";
+import {
+  createTeamCheck,
+  deleteTeamCheck,
+  getTeamCheck,
+} from "../../team-api.js";
 
 test("health and privacy-preserving create/fetch", async (t) => {
   const db = new DatabaseSync(":memory:");
@@ -81,26 +86,22 @@ test("health and privacy-preserving create/fetch", async (t) => {
     actions: ["Verify the employer independently."],
   };
 
-  const created = await fetch(`${base}/api/v1/checks`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
+  const saved = await createTeamCheck(base, {
+    ...payload,
+    message: "This raw message must not be uploaded.",
+    senderEmail: "private@example.com",
   });
-  assert.equal(created.status, 201);
+  assert.ok(saved.expiresAt);
 
-  const saved = await created.json();
-  assert.equal(saved.check.label, "Remote role");
-  assert.ok(saved.expiresAt > saved.createdAt);
+  const fetched = await getTeamCheck(base, saved.id);
+  assert.equal(fetched.check.label, "Remote role");
+  assert.equal(fetched.check.score, 12);
+  assert.equal("message" in fetched.check, false);
+  assert.equal("senderEmail" in fetched.check, false);
 
-  const fetched = await fetch(`${base}/api/v1/checks/${saved.id}`);
-  assert.equal(fetched.status, 200);
-  assert.equal((await fetched.json()).check.score, 12);
-
-  const deleted = await fetch(`${base}/api/v1/checks/${saved.id}`, {
-    method: "DELETE",
-  });
-  assert.equal(deleted.status, 204);
-  assert.equal((await fetch(`${base}/api/v1/checks/${saved.id}`)).status, 404);
+  assert.equal(await deleteTeamCheck(base, saved.id), 204);
+  assert.equal(await getTeamCheck(base, saved.id), null);
+  assert.equal(await deleteTeamCheck(base, saved.id), 404);
 
   const unsupported = await fetch(base + "/api/v1/checks", { method: "POST", body: JSON.stringify(payload) });
   assert.equal(unsupported.status, 415);

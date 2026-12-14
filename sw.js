@@ -1,11 +1,12 @@
 const CACHE_PREFIX = 'offersignal-';
-const CACHE = `${CACHE_PREFIX}v7`;
+const CACHE = `${CACHE_PREFIX}v8`;
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
   './logic.js',
+  './team-api.js',
   './manifest.webmanifest',
   './assets/offersignal-bg.svg',
   './assets/icon-192.png',

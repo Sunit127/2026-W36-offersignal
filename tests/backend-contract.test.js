@@ -1,39 +1,95 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-const app = await readFile(new URL("../app.js", import.meta.url), "utf8");
-const index = await readFile(new URL("../index.html", import.meta.url), "utf8");
-const backend = await readFile(new URL("../backend/src/server.ts", import.meta.url), "utf8");
-test("backend type-checking cannot be silently disabled", () => {
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import {
+  createTeamCheck,
+  deleteTeamCheck,
+  getTeamCheck,
+  teamCheckUrl,
+} from '../team-api.js';
+
+const app = await readFile(new URL('../app.js', import.meta.url), 'utf8');
+const index = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+const backend = await readFile(new URL('../backend/src/server.ts', import.meta.url), 'utf8');
+
+test('backend type-checking cannot be silently disabled', () => {
   assert.doesNotMatch(backend, /@ts-nocheck/);
 });
 
-test("team save uses the minimal privacy-safe API contract", () => {
-  assert.match(app, /OFFERSIGNAL_API_BASE/);
-  assert.match(app, /\/api\/v1\/checks/);
-  assert.ok(app.includes("const privacySafe = { label, channel, score, level, matches, actions };"));
-  assert.ok(app.includes("} = currentResult;"));
+test('team API sends only the minimal privacy-safe contract', async () => {
+  let request;
+  const capability = await createTeamCheck(
+    'https://example.test/',
+    {
+      label: 'Remote role',
+      channel: 'email',
+      score: 12,
+      level: 'low',
+      matches: [],
+      actions: ['Verify independently.'],
+      message: 'private raw message',
+      senderEmail: 'private@example.com',
+    },
+    async (url, init) => {
+      request = { url, init };
+      return new Response(JSON.stringify({
+        id: '00000000-0000-4000-8000-000000000001',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+    },
+  );
+
+  const sent = JSON.parse(request.init.body);
+  assert.equal(request.url, 'https://example.test/api/v1/checks');
+  assert.deepEqual(Object.keys(sent), [
+    'label',
+    'channel',
+    'score',
+    'level',
+    'matches',
+    'actions',
+  ]);
+  assert.equal(capability.id, '00000000-0000-4000-8000-000000000001');
+  assert.ok(request.init.signal instanceof AbortSignal);
 });
-test("team saves remain retrievable and explicitly deletable", () => {
+
+test('team API rejects already-expired capabilities', async () => {
+  await assert.rejects(
+    createTeamCheck('https://example.test', {}, async () => new Response(
+      JSON.stringify({
+        id: '00000000-0000-4000-8000-000000000001',
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      }),
+      { status: 201, headers: { 'Content-Type': 'application/json' } },
+    )),
+    /invalid result capability/,
+  );
+});
+
+test('team API reconciles retrieval and deletion 404 responses', async () => {
+  const id = '00000000-0000-4000-8000-000000000001';
+  const missingFetch = async () => new Response(
+    JSON.stringify({ error: 'check_not_found' }),
+    { status: 404, headers: { 'Content-Type': 'application/json' } },
+  );
+  assert.equal(await getTeamCheck('https://example.test', id, missingFetch), null);
+  assert.equal(await deleteTeamCheck('https://example.test', id, missingFetch), 404);
+  assert.equal(
+    teamCheckUrl('https://example.test/', id),
+    `https://example.test/api/v1/checks/${id}`,
+  );
+});
+
+test('team saves remain recoverable and explicitly deletable in the UI', () => {
   assert.match(index, /id="team-save-id"/);
   assert.match(index, /id="copy-team-link"/);
   assert.match(index, /id="delete-team-copy"/);
-  assert.ok(app.includes("url: `${teamEndpoint()}/${encodeURIComponent(id)}`"));
-  assert.match(app, /sessionStorage\.setItem\(TEAM_SAVE_KEY, JSON\.stringify\(\{ id, expiresAt \}\)\)/);
+  assert.match(app, /sessionStorage\.setItem\(TEAM_SAVE_KEY/);
   assert.match(app, /restoreTeamSave\(\)/);
-  assert.match(app, /method: ['"]DELETE['"]/);
-  assert.match(app, /response\.status !== 204 && response\.status !== 404/);
-  assert.match(app, /typeof data\.expiresAt !== ['"]string['"]/);
+  assert.match(app, /deleteTeamCheck\(API_BASE, teamSave\.id\)/);
 });
 
-test("raw message fields are excluded from team request", () => {
-  const share = app.slice(app.indexOf("async function shareCheck"), app.indexOf("form.addEventListener"));
-  assert.doesNotMatch(share, /JSON\.stringify\(currentResult\)/);
-  assert.doesNotMatch(share, /senderEmail/);
-  assert.match(share, /JSON\.stringify\(privacySafe\)/);
-});
-
-test("result, errors, and score expose accessible semantics", () => {
+test('result, errors, and score expose accessible semantics', () => {
   assert.match(index, /aria-describedby="form-error"/);
   assert.match(index, /id="form-error"[^>]*tabindex="-1"/);
   assert.match(index, /id="result-name"[^>]*tabindex="-1"/);
@@ -43,19 +99,9 @@ test("result, errors, and score expose accessible semantics", () => {
   assert.ok(app.includes('error.focus'));
 });
 
-
-test("local exports omit sender email as well as raw message text", () => {
+test('local exports omit sender email as well as raw message text', () => {
   assert.match(app, /savedChecks\(\)\.map\(\(\{ message, senderEmail, \.\.\.rest \}\)/);
   assert.match(app, /senderEmailOmitted/);
-});
-
-test('team requests have a bounded network timeout', () => {
-  assert.match(app, /function fetchWithTimeout\(input, init = \{\}/);
-  assert.match(app, /new AbortController\(\)/);
-  assert.match(app, /NETWORK_TIMEOUT_MS = 10_000/);
-  assert.match(app, /fetchWithTimeout\(endpoint, \{/);
-  assert.match(app, /fetchWithTimeout\(teamSave\.url, \{/);
-  assert.match(app, /clearTimeout\(timeoutId\)/);
 });
 
 test('import file size is checked before reading contents', () => {

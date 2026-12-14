@@ -5,6 +5,7 @@ const files = [
   "styles.css",
   "app.js",
   "logic.js",
+  "team-api.js",
   "manifest.webmanifest",
   "sw.js",
   "assets",

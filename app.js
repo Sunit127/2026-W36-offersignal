@@ -3,6 +3,11 @@ import {
   assertImportFileSize,
   safeParse,
 } from './logic.js';
+import {
+  createTeamCheck,
+  deleteTeamCheck,
+  teamCheckUrl,
+} from './team-api.js';
 
 const $ = (selector) => document.querySelector(selector);
 const form = $('#offer-form');
@@ -10,30 +15,14 @@ const STORAGE_KEY = 'offersignal-checks-v1';
 const TEAM_SAVE_KEY = 'offersignal-active-team-save-v1';
 const API_BASE = globalThis.OFFERSIGNAL_API_BASE || '';
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-const NETWORK_TIMEOUT_MS = 10_000;
 let currentResult = null;
-
-async function fetchWithTimeout(input, init = {}) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), NETWORK_TIMEOUT_MS);
-
-  try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
 let teamSave = null;
-
-function teamEndpoint() {
-  return `${API_BASE.replace(/\/$/, '')}/api/v1/checks`;
-}
 
 function rememberTeamSave(id, expiresAt) {
   teamSave = {
     id,
     expiresAt,
-    url: `${teamEndpoint()}/${encodeURIComponent(id)}`,
+    url: teamCheckUrl(API_BASE, id),
   };
   $('#team-save-id').textContent = id;
   $('#team-save-expiry').textContent = `Expires ${new Date(expiresAt).toLocaleString()}`;
@@ -312,40 +301,10 @@ async function shareCheck() {
   button.disabled = true;
 
   try {
-    // Keep the opt-in API payload intentionally minimal: no raw message,
-    // sender address, or UI-only fields ever leave this device.
-    const {
-      label,
-      channel,
-      score,
-      level,
-      matches,
-      actions,
-    } = currentResult;
-    const privacySafe = { label, channel, score, level, matches, actions };
-    const endpoint = teamEndpoint();
-    const response = await fetchWithTimeout(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(privacySafe),
-    });
-
-    if (!response.ok) {
-      throw new Error('Server rejected the result');
-    }
-
-    const data = await response.json();
-    if (
-      !data
-      || typeof data.id !== 'string'
-      || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(data.id)
-      || typeof data.expiresAt !== 'string'
-      || !Number.isFinite(Date.parse(data.expiresAt))
-    ) {
-      throw new Error('Server returned an invalid result ID');
-    }
-
-    rememberTeamSave(data.id, data.expiresAt);
+    // The API module selects only privacy-safe derived fields; raw message and
+    // sender data never leave this device.
+    const capability = await createTeamCheck(API_BASE, currentResult);
+    rememberTeamSave(capability.id, capability.expiresAt);
     showToast('Saved to team vault');
   } catch (error) {
     showToast('Could not save; check remains local');
@@ -495,12 +454,9 @@ function wireUpActions() {
     const button = $('#delete-team-copy');
     button.disabled = true;
     try {
-      const response = await fetchWithTimeout(teamSave.url, { method: 'DELETE' });
-      if (response.status !== 204 && response.status !== 404) {
-        throw new Error('Server rejected deletion');
-      }
+      const status = await deleteTeamCheck(API_BASE, teamSave.id);
       clearTeamSave();
-      showToast(response.status === 204
+      showToast(status === 204
         ? 'Team copy deleted'
         : 'Team copy was already absent; local link cleared');
     } catch {
