@@ -4,5 +4,7 @@ dist/
 .DS_Store
 *.log
 coverage/
+playwright-report/
+test-results/
 backend/*.sqlite
 backend/*.sqlite-*

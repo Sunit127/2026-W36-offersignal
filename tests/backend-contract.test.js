@@ -96,7 +96,7 @@ test('result, errors, and score expose accessible semantics', () => {
   assert.match(index, /role="progressbar"[^>]*aria-valuenow="0"/);
   assert.ok(app.includes("$('#result-name').focus"));
   assert.match(app, /aria-valuenow/);
-  assert.ok(app.includes('error.focus'));
+  assert.ok(app.includes('alert.focus'));
 });
 
 test('local exports omit sender email as well as raw message text', () => {

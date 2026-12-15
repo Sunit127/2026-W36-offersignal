@@ -39,6 +39,8 @@ npm run check
 npm test
 npm run build
 npm run smoke
+npx playwright install chromium
+npm run test:browser
 npm --prefix backend ci
 npm run backend-test
 npm audit --audit-level=high
@@ -54,7 +56,12 @@ npm run check   # JavaScript syntax checks
 npm test        # Unit tests for critical matching and validation logic
 npm run build   # Creates the static deployable dist/ directory
 npm run smoke   # Serves dist/ and verifies its primary route and logic asset
+npm run test:browser # Runs rendered keyboard, WCAG, recovery, and responsive checks
 ```
+
+The browser suite uses Chromium and axe-core. Install its runtime once with
+`npx playwright install chromium`; CI installs the browser and its Linux system
+dependencies automatically.
 
 No secrets or configuration are needed. `.env.example` only documents the optional smoke-test port.
 

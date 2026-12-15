@@ -41,6 +41,12 @@ jobs:
       - name: Verify frontend
         run: npm ci && npm run check && npm test && npm run build && npm run smoke
 
+      - name: Install browser test runtime
+        run: npx playwright install --with-deps chromium
+
+      - name: Verify rendered accessibility and recovery flows
+        run: npm run test:browser
+
       - name: Verify backend
         run: |
           npm --prefix backend ci

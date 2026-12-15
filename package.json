@@ -8,10 +8,15 @@
     "test": "node --test tests/*.test.js",
     "build": "node scripts/build.mjs",
     "smoke": "bash scripts/smoke.sh",
+    "test:browser": "playwright test",
     "verify": "npm run check && npm test && npm run build && npm run smoke",
     "backend-test": "npm --prefix backend test"
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.66.0"
   }
 }
