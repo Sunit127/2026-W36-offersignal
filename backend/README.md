@@ -15,6 +15,16 @@ OFFERSIGNAL_CORS_ORIGIN=http://localhost:8080 npm start
 
 Endpoints: `GET /healthz`, `POST /api/v1/checks`, `GET /api/v1/checks/:id`, and `DELETE /api/v1/checks/:id` for explicit retention control. Bodies are capped at 64 KiB, validated, rate-limited per client, CORS-scoped, and returned with defensive headers. Nested match summaries and actions have strict non-blank length bounds and are rejected rather than silently truncated. Saved summaries expire after 30 days by default; configure `OFFERSIGNAL_RETENTION_SECONDS` between 5 minutes and 365 days for a different privacy window. Expired rows are rejected during reads and purged during service activity and by an idle background cleanup loop. Configure `OFFERSIGNAL_CLEANUP_INTERVAL_SECONDS` between 60 seconds and 24 hours (one hour by default). Store the SQLite file on a protected volume and terminate TLS at a reverse proxy. This API stores a result summary only; it is not an identity-verification or scam verdict service.
 
+Rate limiting uses the direct socket peer by default. If and only if the API is
+behind a reverse proxy, set `OFFERSIGNAL_TRUSTED_PROXIES` to that proxy's exact
+IP addresses or CIDR networks, for example `127.0.0.1/32,::1/128`. The API then
+walks `X-Forwarded-For` from the trusted edge and uses the first untrusted
+address as the client key. Invalid configuration prevents startup; malformed or
+overlong forwarding chains fall back to the socket peer. Never trust a broad
+public network, and have the proxy replace—not append untrusted values to—the
+incoming forwarding header. The built-in limiter remains per-process; enforce a
+shared limit at the trusted edge before running multiple API processes.
+
 ## Backup and restore
 
 Retention cleanup runs in-process every hour by default and also during relevant requests. Monitor database size; multi-process deployments may run the idempotent cleanup in each worker. Back up the SQLite file while the service is stopped (or use SQLite’s online backup command), keep backups access-controlled, and test restores:

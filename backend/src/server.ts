@@ -5,6 +5,7 @@ import {
 } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { BlockList, isIP } from "node:net";
 
 const DB_PATH = process.env.OFFERSIGNAL_DB_PATH || "offersignal.sqlite";
 const IS_TEST = process.env.NODE_ENV === "test";
@@ -27,6 +28,8 @@ function configuredRateLimit() {
 const RATE_LIMIT = configuredRateLimit();
 const WINDOW_MS = 60_000;
 export const MAX_TRACKED_CLIENTS = 10_000;
+const MAX_FORWARDED_HOPS = 20;
+const MAX_FORWARDED_LENGTH = 2_048;
 let lastRateCleanup = 0;
 const ALLOWED_ORIGIN = process.env.OFFERSIGNAL_CORS_ORIGIN || "http://localhost:8080";
 const SECURITY_HEADERS = {
@@ -40,6 +43,96 @@ const SECURITY_HEADERS = {
   "Vary": "Origin",
 };
 export const hits = new Map<string, number[]>();
+
+type AddressFamily = "ipv4" | "ipv6";
+
+function normalizeIp(value: string) {
+  let address = value.trim();
+  if (/^::ffff:\d{1,3}(?:\.\d{1,3}){3}$/i.test(address)) {
+    address = address.slice(7);
+  }
+  const version = isIP(address);
+  if (!version) return null;
+  return {
+    address,
+    family: (version === 4 ? "ipv4" : "ipv6") as AddressFamily,
+  };
+}
+
+export function configuredTrustedProxies(
+  rawValue = process.env.OFFERSIGNAL_TRUSTED_PROXIES || "",
+) {
+  const blockList = new BlockList();
+  let count = 0;
+  for (const rawEntry of rawValue.split(",")) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+
+    const parts = entry.split("/");
+    if (parts.length > 2) {
+      throw new Error(`Invalid OFFERSIGNAL_TRUSTED_PROXIES entry: ${entry}`);
+    }
+    const normalized = normalizeIp(parts[0]);
+    if (!normalized) {
+      throw new Error(`Invalid OFFERSIGNAL_TRUSTED_PROXIES entry: ${entry}`);
+    }
+
+    if (parts.length === 1) {
+      blockList.addAddress(normalized.address, normalized.family);
+    } else {
+      const prefix = Number(parts[1]);
+      const maximum = normalized.family === "ipv4" ? 32 : 128;
+      if (!/^\d+$/.test(parts[1]) || prefix < 0 || prefix > maximum) {
+        throw new Error(`Invalid OFFERSIGNAL_TRUSTED_PROXIES entry: ${entry}`);
+      }
+      blockList.addSubnet(normalized.address, prefix, normalized.family);
+    }
+    count += 1;
+  }
+  return { blockList, count };
+}
+
+const TRUSTED_PROXIES = configuredTrustedProxies();
+
+function isTrustedProxy(
+  value: ReturnType<typeof normalizeIp>,
+  trustedProxies: ReturnType<typeof configuredTrustedProxies>,
+) {
+  return Boolean(
+    value
+    && trustedProxies.count
+    && trustedProxies.blockList.check(value.address, value.family),
+  );
+}
+
+export function resolveClientAddress(
+  peer: string | undefined,
+  forwardedFor: string | undefined,
+  trustedProxies = TRUSTED_PROXIES,
+) {
+  const peerAddress = peer ? normalizeIp(peer) : null;
+  if (!peerAddress) return peer || "unknown";
+  if (!forwardedFor || !isTrustedProxy(peerAddress, trustedProxies)) {
+    return peerAddress.address;
+  }
+
+  const rawChain = forwardedFor.split(",");
+  if (
+    forwardedFor.length > MAX_FORWARDED_LENGTH
+    || rawChain.length > MAX_FORWARDED_HOPS
+  ) {
+    return peerAddress.address;
+  }
+  const chain = rawChain.map(normalizeIp);
+  if (chain.some((address) => !address)) return peerAddress.address;
+
+  let current = peerAddress;
+  for (const candidate of chain.reverse()) {
+    if (!isTrustedProxy(current, trustedProxies)) break;
+    current = candidate!;
+  }
+  return current.address;
+}
 
 export function pruneRateLimitEntries(now: number) {
   if (now - lastRateCleanup < WINDOW_MS && hits.size <= MAX_TRACKED_CLIENTS) return;
@@ -293,11 +386,12 @@ function validateInput(input: any) {
 export function createServerForDb(
   db: any,
   cleanupIntervalMs = CLEANUP_INTERVAL_MS,
+  trustedProxies = TRUSTED_PROXIES,
 ) {
   migrate(db);
 
   const server = createServer((req, res) => {
-    handleRequest(req, res, db).catch(() => {
+    handleRequest(req, res, db, trustedProxies).catch(() => {
       // Never expose storage errors or stack traces to clients.
       if (!res.headersSent) {
         sendJsonResponse(res, 503, { error: "service_unavailable" });
@@ -331,7 +425,12 @@ export function createServerForDb(
   return server;
 }
 
-async function handleRequest(req: IncomingMessage, res: ServerResponse, db: any) {
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  db: any,
+  trustedProxies: ReturnType<typeof configuredTrustedProxies>,
+) {
     const contentLength = req.headers["content-length"];
     if (contentLength !== undefined) {
       if (!/^\d+$/.test(contentLength)) {
@@ -342,7 +441,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, db: any)
       }
     }
 
-    const ip = (req.socket.remoteAddress || "unknown").replace(/^::ffff:/, "");
+    const forwardedFor = req.headers["x-forwarded-for"];
+    const ip = resolveClientAddress(
+      req.socket.remoteAddress,
+      typeof forwardedFor === "string" ? forwardedFor : undefined,
+      trustedProxies,
+    );
     if (req.method === "OPTIONS") {
       // CORS preflight should always be answered quickly.
       res.writeHead(204, {

@@ -4,7 +4,15 @@ import assert from "node:assert/strict";
 // Node 22.5+ is required for node:sqlite.
 // @ts-ignore
 import { DatabaseSync } from "node:sqlite";
-import { createServerForDb, migrate, hits, MAX_TRACKED_CLIENTS, pruneRateLimitEntries } from "../src/server.ts";
+import {
+  configuredTrustedProxies,
+  createServerForDb,
+  hits,
+  MAX_TRACKED_CLIENTS,
+  migrate,
+  pruneRateLimitEntries,
+  resolveClientAddress,
+} from "../src/server.ts";
 import {
   createTeamCheck,
   deleteTeamCheck,
@@ -245,6 +253,88 @@ test("rate-limit state is pruned and bounded", () => {
   pruneRateLimitEntries(now);
   assert.equal(hits.size, MAX_TRACKED_CLIENTS);
   hits.clear();
+});
+
+
+test("forwarded client addresses require a trusted proxy", () => {
+  const trusted = configuredTrustedProxies(
+    "127.0.0.0/8, 2001:db8:ffff::/48",
+  );
+
+  assert.equal(
+    resolveClientAddress("198.51.100.9", "203.0.113.4", trusted),
+    "198.51.100.9",
+  );
+  assert.equal(
+    resolveClientAddress("127.0.0.1", "203.0.113.4", trusted),
+    "203.0.113.4",
+  );
+  assert.equal(
+    resolveClientAddress(
+      "127.0.0.1",
+      "203.0.113.4, 2001:db8:ffff::10",
+      trusted,
+    ),
+    "203.0.113.4",
+  );
+  assert.equal(
+    resolveClientAddress("::ffff:127.0.0.1", "203.0.113.5", trusted),
+    "203.0.113.5",
+  );
+
+  assert.equal(
+    resolveClientAddress("127.0.0.1", "not-an-ip", trusted),
+    "127.0.0.1",
+  );
+  assert.equal(
+    resolveClientAddress(
+      "127.0.0.1",
+      Array.from({ length: 21 }, () => "203.0.113.4").join(","),
+      trusted,
+    ),
+    "127.0.0.1",
+  );
+  assert.throws(
+    () => configuredTrustedProxies("127.0.0.1, not-a-network"),
+    /not-a-network/,
+  );
+});
+
+
+test("rate limit separates clients behind a trusted proxy", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const trusted = configuredTrustedProxies("127.0.0.0/8");
+  const server = createServerForDb(db, 60_000, trusted);
+  hits.clear();
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(async () => {
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+    db.close();
+    hits.clear();
+  });
+
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}/not-found`;
+  const firstClient = await Promise.all(
+    Array.from({ length: 60 }, () => {
+      return fetch(url, { headers: { "x-forwarded-for": "203.0.113.10" } });
+    }),
+  );
+  assert.ok(firstClient.every((response) => response.status === 404));
+
+  const secondClient = await fetch(url, {
+    headers: { "x-forwarded-for": "203.0.113.11" },
+  });
+  assert.equal(secondClient.status, 404);
+  const repeatedFirstClient = await fetch(url, {
+    headers: { "x-forwarded-for": "203.0.113.10" },
+  });
+  assert.equal(repeatedFirstClient.status, 429);
 });
 
 
