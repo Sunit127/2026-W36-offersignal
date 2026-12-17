@@ -1,7 +1,9 @@
 import { cp, mkdir, rm } from "node:fs/promises";
 
 const files = [
+  "_headers",
   "index.html",
+  "config.js",
   "styles.css",
   "app.js",
   "logic.js",

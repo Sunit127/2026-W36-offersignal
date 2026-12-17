@@ -19,12 +19,12 @@ The rules return matched categories and their rationale rather than a black-box 
 
 ## Setup and run
 
-Requirements: Node.js 20+ and Python 3 for the optional static server.
+Requirements: Node.js 20+ for the offline-first client.
 
 ```bash
 npm install
 npm run verify
-python3 -m http.server 8080
+npm run preview
 ```
 
 Open `http://localhost:8080`. The manifest includes 192 px and 512 px maskable PNG icons, a stable app identity, and an app-relative scope for consistent installed presentation.
@@ -49,12 +49,37 @@ npm --prefix backend audit --audit-level=high
 
 The live API check starts the Node service on `127.0.0.1:8787`, waits for `/healthz`, stores a result summary, verifies raw message text is absent, fetches it by ID, deletes it, and confirms it is gone. The CI job is a guardrail, not a security guarantee; keep the default local-only mode, restrict CORS, and protect the SQLite volume in production.
 
+## Static deployment security
+
+`npm run build` copies `_headers` into `dist/`. Static platforms that support
+the Netlify-style headers file can consume it directly; on other hosts,
+translate the same values into the host or reverse-proxy configuration. The
+policy denies framing, plugins, inline scripts/styles, ambient browser
+permissions, and off-origin connections. It also keeps unhashed application
+files revalidated so privacy guidance and service-worker updates do not remain
+stale. CI parses the policy, checks the document for incompatible inline code,
+and runs the rendered browser suite with the built headers applied.
+
+The checked-in `connect-src 'self'` policy supports local-only use and an API
+reverse-proxied under the same origin. Set the API origin in `config.js`; its
+empty default keeps team saving disabled. If the optional API is hosted on a
+different origin, add only its exact HTTPS origin to `connect-src` and set the
+API CORS origin to the exact static-site origin. Do not add wildcards,
+`'unsafe-inline'`, or `'unsafe-eval'`. Deploy over HTTPS before relying on HSTS,
+and confirm the live response after every host change:
+
+```bash
+curl -sSI https://offersignal.example/ | grep -Ei \
+  'content-security-policy|strict-transport-security|x-content-type-options'
+```
+
 ## Build and tests
 
 ```bash
 npm run check   # JavaScript syntax checks
 npm test        # Unit tests for critical matching and validation logic
 npm run build   # Creates the static deployable dist/ directory
+npm run preview # Serves dist/ locally with the production security headers
 npm run smoke   # Serves dist/ and verifies its primary route and logic asset
 npm run test:browser # Runs rendered keyboard, WCAG, recovery, and responsive checks
 ```
@@ -111,4 +136,4 @@ npm test
 OFFERSIGNAL_CORS_ORIGIN=http://localhost:8080 npm start
 ```
 
-Set `window.OFFERSIGNAL_API_BASE` in a deployment wrapper to enable “Save result to team.” Without it, the app remains local-only. After an opt-in save, the client validates that the returned bearer ID is well formed and unexpired, then exposes a copyable retrieval URL and an explicit delete action. It keeps one active ID in tab-scoped `sessionStorage`, preserving deletion access across another analysis or a reload without placing the raw message or sender address in storage. A successful delete or closing the tab clears the local capability. The backend integration suite exercises this same frontend module against the live Node/SQLite service through create, retrieve, delete, and already-absent reconciliation. Users should treat the retrieval URL as sensitive. The API requires Node 22.5+ for `node:sqlite`, exposes `GET /healthz`, `POST /api/v1/checks`, `GET /api/v1/checks/:id`, and `DELETE /api/v1/checks/:id` for explicit retention control, and applies body limits, validation, rate limiting, CORS, and security headers. It stores no raw job-message text by default.
+Set `OFFERSIGNAL_API_BASE` in `config.js` to enable “Save result to team.” Without it, the app remains local-only. After an opt-in save, the client validates that the returned bearer ID is well formed and unexpired, then exposes a copyable retrieval URL and an explicit delete action. It keeps one active ID in tab-scoped `sessionStorage`, preserving deletion access across another analysis or a reload without placing the raw message or sender address in storage. A successful delete or closing the tab clears the local capability. The backend integration suite exercises this same frontend module against the live Node/SQLite service through create, retrieve, delete, and already-absent reconciliation. Users should treat the retrieval URL as sensitive. The API requires Node 22.5+ for `node:sqlite`, exposes `GET /healthz`, `POST /api/v1/checks`, `GET /api/v1/checks/:id`, and `DELETE /api/v1/checks/:id` for explicit retention control, and applies body limits, validation, rate limiting, CORS, and security headers. It stores no raw job-message text by default.

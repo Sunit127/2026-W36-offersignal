@@ -11,7 +11,8 @@ test("service worker refreshes the scoped app shell online and falls back offlin
   assert.match(serviceWorker, /event\.request\.mode === ['"]navigate['"]/);
   assert.match(serviceWorker, /Response\.error\(\)/);
   assert.match(serviceWorker, /dynamic\/API routes/);
-  assert.match(serviceWorker, /CACHE_PREFIX}v9/);
+  assert.match(serviceWorker, /CACHE_PREFIX}v10/);
+  assert.match(serviceWorker, /'\.\/config\.js'/);
 
   const networkAttempt = serviceWorker.indexOf("await fetch(event.request)");
   const cacheFallback = serviceWorker.indexOf("await caches.match(cacheKey)");

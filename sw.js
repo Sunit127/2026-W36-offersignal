@@ -1,8 +1,9 @@
 const CACHE_PREFIX = 'offersignal-';
-const CACHE = `${CACHE_PREFIX}v9`;
+const CACHE = `${CACHE_PREFIX}v10`;
 const ASSETS = [
   './',
   './index.html',
+  './config.js',
   './styles.css',
   './app.js',
   './logic.js',

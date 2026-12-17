@@ -10,7 +10,11 @@ async function expectNoWcagViolations(page) {
 }
 
 test('keyboard users reach errors and generated results', async ({ page }) => {
-  await page.goto('/');
+  const response = await page.goto('/');
+  expect(response).not.toBeNull();
+  expect(response.headers()['content-security-policy']).toContain(
+    "default-src 'none'",
+  );
 
   await page.keyboard.press('Tab');
   await expect(page.getByRole('link', { name: 'Skip to checker' })).toBeFocused();
