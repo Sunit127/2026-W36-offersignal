@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 // @ts-ignore
 import { DatabaseSync } from "node:sqlite";
 import {
+  configuredAllowedOrigin,
   configuredTrustedProxies,
   createServerForDb,
   hits,
@@ -298,6 +299,29 @@ test("forwarded client addresses require a trusted proxy", () => {
     () => configuredTrustedProxies("127.0.0.1, not-a-network"),
     /not-a-network/,
   );
+});
+
+
+test("CORS origin must be exact and non-permissive", () => {
+  assert.equal(
+    configuredAllowedOrigin(" https://team.example "),
+    "https://team.example",
+  );
+
+  for (const origin of [
+    "*",
+    "null",
+    "https://team.example/",
+    "https://team.example/path",
+    "https://user:secret@team.example",
+    "file:///tmp/frontend",
+    "https://team.example:99999",
+  ]) {
+    assert.throws(
+      () => configuredAllowedOrigin(origin),
+      /Invalid OFFERSIGNAL_CORS_ORIGIN/,
+    );
+  }
 });
 
 

@@ -31,7 +31,30 @@ export const MAX_TRACKED_CLIENTS = 10_000;
 const MAX_FORWARDED_HOPS = 20;
 const MAX_FORWARDED_LENGTH = 2_048;
 let lastRateCleanup = 0;
-const ALLOWED_ORIGIN = process.env.OFFERSIGNAL_CORS_ORIGIN || "http://localhost:8080";
+export function configuredAllowedOrigin(
+  rawValue = process.env.OFFERSIGNAL_CORS_ORIGIN || "http://localhost:8080",
+) {
+  const origin = rawValue.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new Error(`Invalid OFFERSIGNAL_CORS_ORIGIN: ${origin}`);
+  }
+  if (
+    origin === "*"
+    || origin === "null"
+    || !["http:", "https:"].includes(parsed.protocol)
+    || parsed.username
+    || parsed.password
+    || parsed.origin !== origin
+  ) {
+    throw new Error(`Invalid OFFERSIGNAL_CORS_ORIGIN: ${origin}`);
+  }
+  return origin;
+}
+
+const ALLOWED_ORIGIN = configuredAllowedOrigin();
 const SECURITY_HEADERS = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
