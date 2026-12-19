@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 // @ts-ignore
 import { DatabaseSync } from "node:sqlite";
 import {
+  checkDatabaseReadiness,
   configuredAllowedOrigin,
   configuredTrustedProxies,
   createServerForDb,
@@ -56,11 +57,19 @@ test("health and privacy-preserving create/fetch", async (t) => {
   assert.equal(health.status, 200);
   assert.equal((await health.json()).status, "ok");
 
+  const ready = await fetch(`${base}/readyz`);
+  assert.equal(ready.status, 200);
+  assert.equal((await ready.json()).status, "ready");
+
   // Liveness probes must remain available even when the API quota is exhausted.
   const probes = await Promise.all(
     Array.from({ length: 65 }, () => fetch(base + "/healthz")),
   );
   assert.ok(probes.every((response) => response.status === 200));
+  const readinessProbes = await Promise.all(
+    Array.from({ length: 65 }, () => fetch(base + "/readyz")),
+  );
+  assert.ok(readinessProbes.every((response) => response.status === 200));
 
   const preflight = await fetch(base + "/api/v1/checks", {
     method: "OPTIONS",
@@ -198,7 +207,7 @@ test("health and privacy-preserving create/fetch", async (t) => {
 });
 
 
-test("health reports database failures instead of claiming readiness", async (t) => {
+test("readiness reports database failures while liveness remains available", async (t) => {
   const db = new DatabaseSync(":memory:");
   migrate(db);
   const server = createServerForDb(db);
@@ -214,9 +223,24 @@ test("health reports database failures instead of claiming readiness", async (t)
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   db.close();
-  const response = await fetch("http://127.0.0.1:" + address.port + "/healthz");
-  assert.equal(response.status, 503);
-  assert.deepEqual(await response.json(), { error: "database_unavailable" });
+  const health = await fetch("http://127.0.0.1:" + address.port + "/healthz");
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { status: "ok" });
+
+  const ready = await fetch("http://127.0.0.1:" + address.port + "/readyz");
+  assert.equal(ready.status, 503);
+  assert.deepEqual(await ready.json(), { error: "database_not_ready" });
+});
+
+
+test("readiness requires a writable database", () => {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+  db.exec("PRAGMA query_only=ON");
+
+  assert.throws(() => checkDatabaseReadiness(db));
+
+  db.close();
 });
 
 

@@ -259,6 +259,27 @@ export function openDatabase(path = DB_PATH) {
   return db;
 }
 
+export function checkDatabaseReadiness(db: any) {
+  const result = db.prepare("PRAGMA quick_check(1)").get();
+  if (!result || Object.values(result)[0] !== "ok") {
+    throw new Error("SQLite quick_check failed");
+  }
+
+  let transactionStarted = false;
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    transactionStarted = true;
+    const updated = db.prepare(
+      "UPDATE schema_migrations SET applied_at=applied_at WHERE version=1",
+    ).run();
+    if (updated.changes !== 1) {
+      throw new Error("Schema migration ledger is unavailable");
+    }
+  } finally {
+    if (transactionStarted) db.exec("ROLLBACK");
+  }
+}
+
 function sendJsonResponse(
   response: ServerResponse,
   status: number,
@@ -481,8 +502,11 @@ async function handleRequest(
       return res.end();
     }
 
-    // Keep CORS preflights and liveness probes available under API load.
-    const shouldLimit = req.method !== "OPTIONS" && req.url !== "/healthz";
+    // Keep CORS preflights and operational probes available under API load.
+    const shouldLimit = (
+      req.method !== "OPTIONS"
+      && !["/healthz", "/readyz"].includes(req.url || "")
+    );
     if (shouldLimit) pruneRateLimitEntries(Date.now());
     if (shouldLimit && isRateLimited(ip)) {
       return sendJsonResponse(
@@ -494,12 +518,16 @@ async function handleRequest(
     }
 
     if (req.url === "/healthz" && req.method === "GET") {
-      try {
-        db.prepare("SELECT 1").get();
-      } catch {
-        return sendJsonResponse(res, 503, { error: "database_unavailable" });
-      }
       return sendJsonResponse(res, 200, { status: "ok" });
+    }
+
+    if (req.url === "/readyz" && req.method === "GET") {
+      try {
+        checkDatabaseReadiness(db);
+      } catch {
+        return sendJsonResponse(res, 503, { error: "database_not_ready" });
+      }
+      return sendJsonResponse(res, 200, { status: "ready" });
     }
 
     if (req.url === "/api/v1/checks" && req.method === "POST") {
