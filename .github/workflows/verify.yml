@@ -54,7 +54,9 @@ jobs:
 
       - name: Type-check backend
         working-directory: backend
-        run: npm exec tsc -- --noEmit -p tsconfig.json
+        run: |
+          npm exec tsc -- --noEmit -p tsconfig.json
+          npm run db:verify -- --help > /dev/null
 
       - name: Start API and exercise live contract
         env:

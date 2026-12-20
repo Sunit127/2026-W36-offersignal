@@ -27,15 +27,24 @@ shared limit at the trusted edge before running multiple API processes.
 
 ## Backup and restore
 
-Retention cleanup runs in-process every hour by default and also during relevant requests. Monitor database size; multi-process deployments may run the idempotent cleanup in each worker. Back up the SQLite file while the service is stopped (or use SQLite’s online backup command), keep backups access-controlled, and test restores:
+Retention cleanup runs in-process every hour by default and also during relevant requests. Monitor database size; multi-process deployments may run the idempotent cleanup in each worker. The administration tool uses Node's SQLite online backup API, validates integrity, schema, migration state, and stored JSON, writes through an atomic temporary file, refuses to overwrite an existing backup, and restricts new backup files to mode `0600`:
 
 ```bash
 mkdir -p backups
-sqlite3 backend/offersignal.sqlite ".backup 'backups/offersignal.sqlite'"
-sqlite3 backups/offersignal.sqlite "PRAGMA integrity_check;"
-# Restore only after stopping Node and preserving the current file.
-cp backend/offersignal.sqlite backend/offersignal.sqlite.before-restore
-sqlite3 backend/offersignal.sqlite ".restore 'backups/offersignal.sqlite'"
+cd backend
+npm run db:verify
+npm run db:backup -- \
+  ../backups/offersignal-$(date -u +%Y%m%dT%H%M%SZ).sqlite
 ```
 
-Backups contain privacy-reduced result summaries and IDs. Encrypt them at rest, restrict file permissions, and delete them according to the same retention policy; raw job-message text should never be present.
+Test restores on a non-production copy first. For an actual restore, stop the Node process, confirm that no process has the database open, and ensure a clean SQLite shutdown has removed `-wal`/`-shm` sidecars. The restore command requires an explicit acknowledgement, verifies the incoming backup, and retains a verified timestamped safety copy of the current database:
+
+```bash
+npm run db:restore -- \
+  ../backups/offersignal-20261220T120000Z.sqlite \
+  offersignal.sqlite \
+  --confirm-service-stopped
+npm run db:verify
+```
+
+Pass the database path as the second positional argument when `OFFERSIGNAL_DB_PATH` is not set. Backups contain privacy-reduced result summaries and bearer IDs; raw job-message text should never be present. Store backups outside the web root, encrypt them at rest, restrict access, exclude identifiers and paths from logs, and delete them according to the same retention policy. Replicate them off-host and regularly prove that a restored copy reaches `/readyz`; a backup that has never been restored is not a recovery plan.
