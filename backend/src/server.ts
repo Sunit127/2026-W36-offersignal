@@ -4,7 +4,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 
 const DB_PATH = process.env.OFFERSIGNAL_DB_PATH || "offersignal.sqlite";
@@ -14,6 +14,30 @@ const MAX_BODY = 64 * 1024; // Maximum accepted payload size in bytes.
 const REQUEST_TIMEOUT_MS = 15_000;
 const HEADERS_TIMEOUT_MS = 10_000;
 const KEEP_ALIVE_TIMEOUT_MS = 5_000;
+const SQLITE_STARTUP_RETRIES = 50;
+const SQLITE_STARTUP_RETRY_MS = 100;
+const startupWait = new Int32Array(new SharedArrayBuffer(4));
+
+export function enableWriteAheadLogging(
+  db: any,
+  retries = SQLITE_STARTUP_RETRIES,
+  retryMs = SQLITE_STARTUP_RETRY_MS,
+) {
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    try {
+      db.exec("PRAGMA journal_mode=WAL");
+      return;
+    } catch (error: any) {
+      const locked = error?.errcode === 5 || /database is locked/i.test(
+        String(error?.message || error),
+      );
+      if (!locked || attempt === retries) throw error;
+      // DatabaseSync is synchronous; Atomics.wait provides a bounded sleep
+      // without burning CPU while another worker finishes first-time WAL setup.
+      Atomics.wait(startupWait, 0, 0, retryMs);
+    }
+  }
+}
 
 function configuredRateLimit() {
   // Invalid configuration must fall back to a bounded quota, never NaN.
@@ -27,10 +51,9 @@ function configuredRateLimit() {
 
 const RATE_LIMIT = configuredRateLimit();
 const WINDOW_MS = 60_000;
-export const MAX_TRACKED_CLIENTS = 10_000;
+export const MAX_RATE_LIMIT_BUCKETS = 10_000;
 const MAX_FORWARDED_HOPS = 20;
 const MAX_FORWARDED_LENGTH = 2_048;
-let lastRateCleanup = 0;
 export function configuredAllowedOrigin(
   rawValue = process.env.OFFERSIGNAL_CORS_ORIGIN || "http://localhost:8080",
 ) {
@@ -65,7 +88,6 @@ const SECURITY_HEADERS = {
   "X-Permitted-Cross-Domain-Policies": "none",
   "Vary": "Origin",
 };
-export const hits = new Map<string, number[]>();
 
 type AddressFamily = "ipv4" | "ipv6";
 
@@ -157,23 +179,6 @@ export function resolveClientAddress(
   return current.address;
 }
 
-export function pruneRateLimitEntries(now: number) {
-  if (now - lastRateCleanup < WINDOW_MS && hits.size <= MAX_TRACKED_CLIENTS) return;
-  lastRateCleanup = now;
-  for (const [key, timestamps] of hits) {
-    const recent = timestamps.filter((timestamp) => now - timestamp < WINDOW_MS);
-    if (recent.length) hits.set(key, recent);
-    else hits.delete(key);
-  }
-  if (hits.size > MAX_TRACKED_CLIENTS) {
-    const newest = [...hits.entries()]
-      .sort(([, a], [, b]) => b[b.length - 1] - a[a.length - 1])
-      .slice(0, MAX_TRACKED_CLIENTS);
-    hits.clear();
-    for (const entry of newest) hits.set(entry[0], entry[1]);
-  }
-}
-
 class ValidationError extends Error {}
 
 function isBoundedText(value: unknown, maxLength: number) {
@@ -218,38 +223,134 @@ function purgeExpired(db: any) {
 }
 
 export function migrate(db: any) {
-  db.exec("PRAGMA journal_mode=WAL");
-  db.exec(
-    "CREATE TABLE IF NOT EXISTS schema_migrations " +
-      "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
-  );
-  if (!db.prepare("SELECT version FROM schema_migrations WHERE version=1").get()) {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS checks (
-        id TEXT PRIMARY KEY,
-        payload TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL
-      )
-    `);
-    db.prepare(
-      "INSERT INTO schema_migrations(version, applied_at) VALUES(1, ?)",
-    ).run(new Date().toISOString());
-  }
+  // Apply the contention wait before WAL setup so simultaneous worker starts
+  // do not fail while another process is creating or upgrading the database.
+  db.exec("PRAGMA busy_timeout=5000");
+  enableWriteAheadLogging(db);
+  // Serialize schema inspection and upgrades across simultaneous workers.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS schema_migrations " +
+        "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+    );
+    if (!db.prepare("SELECT version FROM schema_migrations WHERE version=1").get()) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS checks (
+          id TEXT PRIMARY KEY,
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        )
+      `);
+      db.prepare(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(1, ?)",
+      ).run(new Date().toISOString());
+    }
 
-  const columns = db.prepare("PRAGMA table_info(checks)").all();
-  if (!columns.some((column: any) => column.name === "expires_at")) {
-    db.exec("ALTER TABLE checks ADD COLUMN expires_at TEXT");
-  }
+    const columns = db.prepare("PRAGMA table_info(checks)").all();
+    if (!columns.some((column: any) => column.name === "expires_at")) {
+      db.exec("ALTER TABLE checks ADD COLUMN expires_at TEXT");
+    }
 
-  const legacyRows = db.prepare(
-    "SELECT id,created_at FROM checks WHERE expires_at IS NULL",
-  ).all();
-  for (const row of legacyRows) {
-    db.prepare("UPDATE checks SET expires_at=? WHERE id=?")
-      .run(expiryFor(row.created_at), row.id);
+    const legacyRows = db.prepare(
+      "SELECT id,created_at FROM checks WHERE expires_at IS NULL",
+    ).all();
+    for (const row of legacyRows) {
+      db.prepare("UPDATE checks SET expires_at=? WHERE id=?")
+        .run(expiryFor(row.created_at), row.id);
+    }
+
+    if (!db.prepare("SELECT version FROM schema_migrations WHERE version=2").get()) {
+      // Share short-lived quota state across API workers without retaining
+      // plaintext client addresses.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS rate_limit_config (
+          id INTEGER PRIMARY KEY CHECK(id=1),
+          salt BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+          client_hash BLOB PRIMARY KEY,
+          window_start INTEGER NOT NULL,
+          request_count INTEGER NOT NULL CHECK(request_count > 0)
+        );
+        CREATE INDEX IF NOT EXISTS rate_limit_window_idx
+          ON rate_limit_buckets(window_start);
+      `);
+      db.prepare(
+        "INSERT OR IGNORE INTO rate_limit_config(id,salt) VALUES(1,?)",
+      ).run(randomBytes(32));
+      db.prepare(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES(2, ?)",
+      ).run(new Date().toISOString());
+    }
+    purgeExpired(db);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
-  purgeExpired(db);
+}
+
+export function checkRateLimit(
+  db: any,
+  clientKey: string,
+  now = Date.now(),
+  limit = RATE_LIMIT,
+  maxBuckets = MAX_RATE_LIMIT_BUCKETS,
+) {
+  const windowStart = now - (now % WINDOW_MS);
+  const retryAfter = Math.max(1, Math.ceil((windowStart + WINDOW_MS - now) / 1000));
+  const salt = db.prepare(
+    "SELECT salt FROM rate_limit_config WHERE id=1",
+  ).get()?.salt;
+  if (!(salt instanceof Uint8Array) || salt.length !== 32) {
+    throw new Error("Rate-limit configuration is unavailable");
+  }
+  const clientHash = createHmac("sha256", Buffer.from(salt))
+    .update(clientKey)
+    .digest();
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.prepare("DELETE FROM rate_limit_buckets WHERE window_start < ?")
+      .run(windowStart);
+    const row = db.prepare(
+      "SELECT window_start,request_count FROM rate_limit_buckets "
+      + "WHERE client_hash=?",
+    ).get(clientHash);
+    let requestCount: number;
+    if (!row) {
+      const bucketCount = db.prepare(
+        "SELECT COUNT(*) AS count FROM rate_limit_buckets",
+      ).get().count;
+      if (bucketCount >= maxBuckets) {
+        db.exec("ROLLBACK");
+        return { limited: true, retryAfter };
+      }
+      requestCount = 1;
+      db.prepare(
+        "INSERT INTO rate_limit_buckets"
+        + "(client_hash,window_start,request_count) VALUES(?,?,?)",
+      ).run(clientHash, windowStart, requestCount);
+    } else if (row.window_start !== windowStart) {
+      requestCount = 1;
+      db.prepare(
+        "UPDATE rate_limit_buckets SET window_start=?,request_count=1 "
+        + "WHERE client_hash=?",
+      ).run(windowStart, clientHash);
+    } else {
+      requestCount = Math.min(row.request_count + 1, limit + 1);
+      db.prepare(
+        "UPDATE rate_limit_buckets SET request_count=? WHERE client_hash=?",
+      ).run(requestCount, clientHash);
+    }
+    db.exec("COMMIT");
+    return { limited: requestCount > limit, retryAfter };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export function openDatabase(path = DB_PATH) {
@@ -269,8 +370,14 @@ export function checkDatabaseReadiness(db: any) {
   try {
     db.exec("BEGIN IMMEDIATE");
     transactionStarted = true;
+    const salt = db.prepare(
+      "SELECT salt FROM rate_limit_config WHERE id=1",
+    ).get()?.salt;
+    if (!(salt instanceof Uint8Array) || salt.length !== 32) {
+      throw new Error("Rate-limit configuration is unavailable");
+    }
     const updated = db.prepare(
-      "UPDATE schema_migrations SET applied_at=applied_at WHERE version=1",
+      "UPDATE schema_migrations SET applied_at=applied_at WHERE version=2",
     ).run();
     if (updated.changes !== 1) {
       throw new Error("Schema migration ledger is unavailable");
@@ -300,21 +407,6 @@ function sendJsonResponse(
     ...extraHeaders,
   });
   response.end(JSON.stringify(body));
-}
-
-function isRateLimited(ip: string) {
-  const now = Date.now();
-  const prior = (hits.get(ip) || []).filter(
-    (timestamp) => now - timestamp < WINDOW_MS,
-  );
-  if (prior.length >= RATE_LIMIT) {
-    // Reject rapid bursts before parsing body or touching disk.
-    return true;
-  }
-
-  prior.push(now);
-  hits.set(ip, prior);
-  return false;
 }
 
 async function readRequestBody(req: IncomingMessage) {
@@ -507,14 +599,16 @@ async function handleRequest(
       req.method !== "OPTIONS"
       && !["/healthz", "/readyz"].includes(req.url || "")
     );
-    if (shouldLimit) pruneRateLimitEntries(Date.now());
-    if (shouldLimit && isRateLimited(ip)) {
-      return sendJsonResponse(
-        res,
-        429,
-        { error: "rate_limit_exceeded" },
-        { "Retry-After": "60" },
-      );
+    if (shouldLimit) {
+      const rateLimit = checkRateLimit(db, ip);
+      if (rateLimit.limited) {
+        return sendJsonResponse(
+          res,
+          429,
+          { error: "rate_limit_exceeded" },
+          { "Retry-After": String(rateLimit.retryAfter) },
+        );
+      }
     }
 
     if (req.url === "/healthz" && req.method === "GET") {

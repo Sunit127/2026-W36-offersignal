@@ -1,18 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // Node 22.5+ is required for node:sqlite.
 // @ts-ignore
 import { DatabaseSync } from "node:sqlite";
 import {
   checkDatabaseReadiness,
+  checkRateLimit,
   configuredAllowedOrigin,
   configuredTrustedProxies,
   createServerForDb,
-  hits,
-  MAX_TRACKED_CLIENTS,
+  enableWriteAheadLogging,
   migrate,
-  pruneRateLimitEntries,
   resolveClientAddress,
 } from "../src/server.ts";
 import {
@@ -21,9 +23,37 @@ import {
   getTeamCheck,
 } from "../../team-api.js";
 
+test("WAL setup retries only transient startup locks", () => {
+  let attempts = 0;
+  enableWriteAheadLogging(
+    {
+      exec() {
+        attempts += 1;
+        if (attempts < 3) {
+          const error: any = new Error("database is locked");
+          error.errcode = 5;
+          throw error;
+        }
+      },
+    },
+    3,
+    1,
+  );
+  assert.equal(attempts, 3);
+  assert.throws(
+    () => enableWriteAheadLogging({
+      exec: () => {
+        throw new Error("denied");
+      },
+    }),
+    /denied/,
+  );
+});
+
 test("health and privacy-preserving create/fetch", async (t) => {
   const db = new DatabaseSync(":memory:");
   migrate(db);
+  assert.equal(db.prepare("PRAGMA busy_timeout").get()?.timeout, 5_000);
 
   const server = createServerForDb(db);
   assert.equal(server.requestTimeout, 15_000);
@@ -269,15 +299,55 @@ test("migrate adopts a legacy checks table without a migration ledger", () => {
 });
 
 
-test("rate-limit state is pruned and bounded", () => {
-  const now = Date.now() + 60_001;
-  hits.clear();
-  for (let index = 0; index < MAX_TRACKED_CLIENTS + 1; index += 1) {
-    hits.set("client-" + index, [now]);
-  }
-  pruneRateLimitEntries(now);
-  assert.equal(hits.size, MAX_TRACKED_CLIENTS);
-  hits.clear();
+test("rate limit is shared and discards plaintext addresses", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "offersignal-rate-limit-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "shared.sqlite");
+  const firstWorker = new DatabaseSync(path);
+  migrate(firstWorker);
+  const secondWorker = new DatabaseSync(path);
+  migrate(secondWorker);
+  t.after(() => {
+    firstWorker.close();
+    secondWorker.close();
+  });
+
+  assert.deepEqual(
+    checkRateLimit(firstWorker, "203.0.113.25", 1_800_000_000_000, 1),
+    { limited: false, retryAfter: 60 },
+  );
+  assert.deepEqual(
+    checkRateLimit(secondWorker, "203.0.113.25", 1_800_000_001_000, 1),
+    { limited: true, retryAfter: 59 },
+  );
+  const stored = secondWorker.prepare(
+    "SELECT client_hash FROM rate_limit_buckets",
+  ).get() as { client_hash: Uint8Array } | undefined;
+  assert.ok(stored);
+  assert.equal(
+    Buffer.from(stored.client_hash).includes(Buffer.from("203.0.113.25")),
+    false,
+  );
+});
+
+
+test("rate limit prunes old windows and bounds new clients", () => {
+  const db = new DatabaseSync(":memory:");
+  migrate(db);
+
+  assert.equal(
+    checkRateLimit(db, "203.0.113.1", 1_800_000_000_000, 60, 1).limited,
+    false,
+  );
+  assert.equal(
+    checkRateLimit(db, "203.0.113.2", 1_800_000_001_000, 60, 1).limited,
+    true,
+  );
+  assert.equal(
+    checkRateLimit(db, "203.0.113.2", 1_800_000_060_000, 60, 1).limited,
+    false,
+  );
+  db.close();
 });
 
 
@@ -353,7 +423,6 @@ test("rate limit separates clients behind a trusted proxy", async (t) => {
   const db = new DatabaseSync(":memory:");
   const trusted = configuredTrustedProxies("127.0.0.0/8");
   const server = createServerForDb(db, 60_000, trusted);
-  hits.clear();
   await new Promise<void>((resolve) => {
     server.listen(0, "127.0.0.1", resolve);
   });
@@ -362,7 +431,6 @@ test("rate limit separates clients behind a trusted proxy", async (t) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
     db.close();
-    hits.clear();
   });
 
   const address = server.address();

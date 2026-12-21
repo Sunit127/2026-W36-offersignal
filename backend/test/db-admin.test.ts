@@ -45,6 +45,12 @@ test("backup and restore preserve verified data", async (t) => {
   const databasePath = join(directory, "offersignal.sqlite");
   const backupPath = join(directory, "backup.sqlite");
   createDatabase(databasePath, "Original");
+  const sourceDatabase = new DatabaseSync(databasePath);
+  sourceDatabase.prepare(
+    "INSERT INTO rate_limit_buckets"
+    + "(client_hash,window_start,request_count) VALUES(?,?,?)",
+  ).run(Buffer.alloc(32, 1), 1_800_000_000, 1);
+  sourceDatabase.close();
 
   assert.deepEqual(
     await backupDatabase(databasePath, backupPath),
@@ -52,6 +58,22 @@ test("backup and restore preserve verified data", async (t) => {
   );
   assert.deepEqual(verifyDatabase(backupPath), { checks: 1 });
   assert.equal(statSync(backupPath).mode & 0o777, 0o600);
+  const sourceAfterBackup = new DatabaseSync(databasePath, { readOnly: true });
+  assert.equal(
+    sourceAfterBackup.prepare(
+      "SELECT COUNT(*) AS count FROM rate_limit_buckets",
+    ).get()?.count,
+    1,
+  );
+  sourceAfterBackup.close();
+  const backupCopy = new DatabaseSync(backupPath, { readOnly: true });
+  assert.equal(
+    backupCopy.prepare(
+      "SELECT COUNT(*) AS count FROM rate_limit_buckets",
+    ).get()?.count,
+    0,
+  );
+  backupCopy.close();
 
   const database = new DatabaseSync(databasePath);
   database.prepare("UPDATE checks SET payload=?").run(
@@ -94,6 +116,24 @@ test("backup refuses overwrite and invalid schema", async (t) => {
         && /Missing required table/.test(error.message);
     },
   );
+
+  const legacyPath = join(directory, "legacy.sqlite");
+  const legacy = new DatabaseSync(legacyPath);
+  legacy.exec(`
+    CREATE TABLE schema_migrations (
+      version INTEGER PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+    INSERT INTO schema_migrations(version,applied_at) VALUES(1, 'now');
+    CREATE TABLE checks (
+      id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT
+    );
+  `);
+  legacy.close();
+  assert.deepEqual(verifyDatabase(legacyPath), { checks: 0 });
 });
 
 test("restore refuses a database with active sidecars", async (t) => {

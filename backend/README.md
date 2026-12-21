@@ -15,19 +15,25 @@ OFFERSIGNAL_CORS_ORIGIN=http://localhost:8080 npm start
 
 Endpoints: `GET /healthz` for process liveness, `GET /readyz` for SQLite integrity/write readiness, `POST /api/v1/checks`, `GET /api/v1/checks/:id`, and `DELETE /api/v1/checks/:id` for explicit retention control. Point load balancer readiness checks at `/readyz`; it runs SQLite's limited-error quick check and a rolled-back write probe. Bodies are capped at 64 KiB, validated, rate-limited per client, CORS-scoped, and returned with defensive headers. `OFFERSIGNAL_CORS_ORIGIN` must be one exact `http://` or `https://` origin (no path, credentials, `null`, or `*`); an invalid value stops startup instead of silently weakening the browser boundary. Nested match summaries and actions have strict non-blank length bounds and are rejected rather than silently truncated. Saved summaries expire after 30 days by default; configure `OFFERSIGNAL_RETENTION_SECONDS` between 5 minutes and 365 days for a different privacy window. Expired rows are rejected during reads and purged during service activity and by an idle background cleanup loop. Configure `OFFERSIGNAL_CLEANUP_INTERVAL_SECONDS` between 60 seconds and 24 hours (one hour by default). Store the SQLite file on a protected volume and terminate TLS at a reverse proxy. This API stores a result summary only; it is not an identity-verification or scam verdict service.
 
-Rate limiting uses the direct socket peer by default. If and only if the API is
+Rate limiting uses the direct socket peer by default. Short-lived quota buckets
+are stored in SQLite, shared across API workers, and keyed by an
+installation-specific HMAC so plaintext client addresses are not retained. Old
+buckets are removed as new requests arrive, and the table fails closed at
+10,000 active client buckets. If and only if the API is
 behind a reverse proxy, set `OFFERSIGNAL_TRUSTED_PROXIES` to that proxy's exact
 IP addresses or CIDR networks, for example `127.0.0.1/32,::1/128`. The API then
 walks `X-Forwarded-For` from the trusted edge and uses the first untrusted
 address as the client key. Invalid configuration prevents startup; malformed or
 overlong forwarding chains fall back to the socket peer. Never trust a broad
 public network, and have the proxy replace—not append untrusted values to—the
-incoming forwarding header. The built-in limiter remains per-process; enforce a
-shared limit at the trusted edge before running multiple API processes.
+incoming forwarding header. The SQLite limiter coordinates processes that
+share the same database volume. Keep a trusted-edge limit as the first line of
+defense for high-volume or multi-host deployments; SQLite is not a distributed
+denial-of-service shield.
 
 ## Backup and restore
 
-Retention cleanup runs in-process every hour by default and also during relevant requests. Monitor database size; multi-process deployments may run the idempotent cleanup in each worker. The administration tool uses Node's SQLite online backup API, validates integrity, schema, migration state, and stored JSON, writes through an atomic temporary file, refuses to overwrite an existing backup, and restricts new backup files to mode `0600`:
+Retention cleanup runs in-process every hour by default and also during relevant requests. Monitor database size; multi-process deployments may run the idempotent cleanup in each worker. The administration tool uses Node's SQLite online backup API, validates integrity, schema, migration state, and stored JSON, removes short-lived rate-limit buckets from the copy, writes through an atomic temporary file, refuses to overwrite an existing backup, and restricts new backup files to mode `0600`:
 
 ```bash
 mkdir -p backups

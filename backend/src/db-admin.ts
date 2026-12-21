@@ -20,6 +20,13 @@ const REQUIRED_COLUMNS = new Map([
   ["checks", new Set(["id", "payload", "created_at", "expires_at"])],
   ["schema_migrations", new Set(["version", "applied_at"])],
 ]);
+const RATE_LIMIT_COLUMNS = new Map([
+  ["rate_limit_config", new Set(["id", "salt"])],
+  [
+    "rate_limit_buckets",
+    new Set(["client_hash", "window_start", "request_count"]),
+  ],
+]);
 
 export class DatabaseAdminError extends Error {}
 
@@ -62,11 +69,39 @@ export function verifyDatabase(databasePath: string): Verification {
       }
     }
 
-    const migration = database
+    const migrationOne = database
       .prepare("SELECT 1 FROM schema_migrations WHERE version=1")
       .get();
-    if (!migration) {
+    if (!migrationOne) {
       throw new DatabaseAdminError("Required schema migration 1 is missing");
+    }
+
+    const migrationTwo = database
+      .prepare("SELECT 1 FROM schema_migrations WHERE version=2")
+      .get();
+    if (migrationTwo) {
+      for (const [table, requiredColumns] of RATE_LIMIT_COLUMNS) {
+        if (!tables.has(table)) {
+          throw new DatabaseAdminError(`Missing required table: ${table}`);
+        }
+        const columns = new Set(
+          database.prepare(`PRAGMA table_info(${table})`).all()
+            .map((row: any) => row.name),
+        );
+        const missing = [...requiredColumns]
+          .filter((column) => !columns.has(column));
+        if (missing.length) {
+          throw new DatabaseAdminError(
+            `Table ${table} is missing required columns: ${missing.join(", ")}`,
+          );
+        }
+      }
+      const salt = database.prepare(
+        "SELECT salt FROM rate_limit_config WHERE id=1",
+      ).get()?.salt;
+      if (!(salt instanceof Uint8Array) || salt.length !== 32) {
+        throw new DatabaseAdminError("Rate-limit configuration is invalid");
+      }
     }
 
     let checkCount = 0;
@@ -127,6 +162,20 @@ async function copyDatabase(source: string, destination: string) {
     await backup(sourceDatabase, temporary);
     sourceDatabase.close();
     sourceDatabase = undefined;
+    const sanitizedDatabase = new DatabaseSync(temporary);
+    try {
+      // Quota buckets are operational ephemera and may represent pseudonymous
+      // client activity; never extend their lifetime in a backup or restore.
+      const hasRateBuckets = sanitizedDatabase.prepare(
+        "SELECT 1 FROM sqlite_schema "
+        + "WHERE type='table' AND name='rate_limit_buckets'",
+      ).get();
+      if (hasRateBuckets) {
+        sanitizedDatabase.exec("DELETE FROM rate_limit_buckets");
+      }
+    } finally {
+      sanitizedDatabase.close();
+    }
     chmodSync(temporary, 0o600);
     verifyDatabase(temporary);
     renameSync(temporary, destination);
