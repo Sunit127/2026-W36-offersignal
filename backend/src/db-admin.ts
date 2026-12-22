@@ -5,8 +5,10 @@ import {
   fsyncSync,
   lstatSync,
   openSync,
+  readdirSync,
   renameSync,
   rmSync,
+  unlinkSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, resolve } from "node:path";
@@ -27,6 +29,7 @@ const RATE_LIMIT_COLUMNS = new Map([
     new Set(["client_hash", "window_start", "request_count"]),
   ],
 ]);
+const BACKUP_NAME_RE = /^offersignal-(\d{8}T\d{6}Z)\.sqlite$/;
 
 export class DatabaseAdminError extends Error {}
 
@@ -271,6 +274,113 @@ export async function restoreDatabase(
   return { details, safetyCopy };
 }
 
+type PruneOptions = {
+  retentionDays: number;
+  keep?: number;
+  apply?: boolean;
+  now?: Date;
+};
+
+function formatTimestamp(date: Date) {
+  return date.toISOString()
+    .replaceAll("-", "")
+    .replaceAll(":", "")
+    .replace(/\.\d{3}Z$/, "Z");
+}
+
+function parseBackupTimestamp(value: string) {
+  const iso = `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`
+    + `T${value.slice(9, 11)}:${value.slice(11, 13)}:${value.slice(13, 15)}Z`;
+  const timestamp = new Date(iso);
+  if (Number.isNaN(timestamp.getTime()) || formatTimestamp(timestamp) !== value) {
+    throw new DatabaseAdminError(`Invalid managed backup timestamp: ${value}`);
+  }
+  return timestamp.getTime();
+}
+
+export function pruneBackups(
+  directoryPath: string,
+  options: PruneOptions,
+) {
+  const { retentionDays, keep = 3, apply = false } = options;
+  if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650) {
+    throw new DatabaseAdminError("Retention days must be between 1 and 3650");
+  }
+  if (!Number.isInteger(keep) || keep < 1 || keep > 100) {
+    throw new DatabaseAdminError("Keep count must be between 1 and 100");
+  }
+  if (existsSync(directoryPath) && lstatSync(directoryPath).isSymbolicLink()) {
+    throw new DatabaseAdminError("Backup directory must not be a symlink");
+  }
+
+  const directory = resolve(directoryPath);
+  if (!existsSync(directory) || !lstatSync(directory).isDirectory()) {
+    throw new DatabaseAdminError(`Backup directory does not exist: ${directory}`);
+  }
+  const now = options.now || new Date();
+  if (Number.isNaN(now.getTime())) {
+    throw new DatabaseAdminError("Current time is invalid");
+  }
+
+  const backups = readdirSync(directory).flatMap((name) => {
+    const match = BACKUP_NAME_RE.exec(name);
+    if (!match) return [];
+    const path = resolve(directory, name);
+    const stats = lstatSync(path);
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      throw new DatabaseAdminError(
+        `Managed backup path is not a regular file: ${name}`,
+      );
+    }
+    const timestampMs = parseBackupTimestamp(match[1]);
+    if (timestampMs > now.getTime() + 5 * 60 * 1000) {
+      throw new DatabaseAdminError(
+        `Managed backup has a future timestamp: ${name}`,
+      );
+    }
+    return [{ name, path, timestampMs, dev: stats.dev, ino: stats.ino }];
+  });
+  backups.sort((left, right) => right.timestampMs - left.timestampMs);
+
+  // Never remove an older recovery point until the protected recent set is
+  // known to contain structurally valid, readable backups.
+  for (const backupFile of backups.slice(0, keep)) {
+    verifyDatabase(backupFile.path);
+  }
+
+  const cutoffMs = now.getTime() - retentionDays * 24 * 60 * 60 * 1000;
+  const candidates = backups.slice(keep)
+    .filter((backupFile) => backupFile.timestampMs < cutoffMs);
+  if (apply && candidates.length) {
+    for (const backupFile of candidates) {
+      const currentStats = lstatSync(backupFile.path);
+      if (
+        currentStats.isSymbolicLink()
+        || currentStats.dev !== backupFile.dev
+        || currentStats.ino !== backupFile.ino
+      ) {
+        throw new DatabaseAdminError(
+          `Managed backup changed during pruning: ${backupFile.name}`,
+        );
+      }
+      unlinkSync(backupFile.path);
+    }
+    const directoryHandle = openSync(directory, "r");
+    try {
+      fsyncSync(directoryHandle);
+    } finally {
+      closeSync(directoryHandle);
+    }
+  }
+
+  return {
+    candidates: candidates.map((backupFile) => backupFile.name),
+    retained: backups
+      .filter((backupFile) => existsSync(backupFile.path))
+      .map((backupFile) => backupFile.name),
+  };
+}
+
 function defaultDatabase() {
   return process.env.OFFERSIGNAL_DB_PATH || "offersignal.sqlite";
 }
@@ -281,6 +391,7 @@ function usage() {
     "  npm --prefix backend run db:verify -- [database]",
     "  npm --prefix backend run db:backup -- <destination> [database]",
     "  npm --prefix backend run db:restore -- <backup> [database] --confirm-service-stopped",
+    "  npm --prefix backend run db:prune -- <directory> --retention-days <days> [--keep <count>] [--apply]",
   ].join("\n");
 }
 
@@ -323,6 +434,25 @@ async function main() {
       `Restored ${result.details.checks} saved result(s) to ${database}; `
       + `previous database saved at ${result.safetyCopy}`,
     );
+    return;
+  }
+  if (command === "prune") {
+    if (!args[0]) throw new DatabaseAdminError(`Directory required\n${usage()}`);
+    const retentionIndex = args.indexOf("--retention-days");
+    const keepIndex = args.indexOf("--keep");
+    const retentionDays = Number(args[retentionIndex + 1]);
+    const keep = keepIndex === -1 ? 3 : Number(args[keepIndex + 1]);
+    if (retentionIndex === -1) {
+      throw new DatabaseAdminError(`--retention-days is required\n${usage()}`);
+    }
+    const result = pruneBackups(args[0], {
+      retentionDays,
+      keep,
+      apply: args.includes("--apply"),
+    });
+    const mode = args.includes("--apply") ? "Deleted" : "Would delete";
+    console.log(`${mode}: ${result.candidates.join(", ") || "none"}`);
+    console.log(`Retained ${result.retained.length} managed backup(s)`);
     return;
   }
   throw new DatabaseAdminError(`Unknown command: ${command}\n${usage()}`);

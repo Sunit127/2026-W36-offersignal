@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,6 +18,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   backupDatabase,
   DatabaseAdminError,
+  pruneBackups,
   restoreDatabase,
   verifyDatabase,
 } from "../src/db-admin.ts";
@@ -149,5 +158,76 @@ test("restore refuses a database with active sidecars", async (t) => {
   await assert.rejects(
     () => restoreDatabase(backupPath, databasePath, true),
     /sidecars exist/,
+  );
+});
+
+test("backup pruning is dry-run first and preserves a verified minimum", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "offersignal-prune-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const names = [
+    "offersignal-20260901T000000Z.sqlite",
+    "offersignal-20261001T000000Z.sqlite",
+    "offersignal-20261220T000000Z.sqlite",
+    "offersignal-20261221T000000Z.sqlite",
+  ];
+  for (const name of names) createDatabase(join(directory, name), name);
+  const unrelated = join(directory, "manual-copy.sqlite");
+  createDatabase(unrelated, "Manual");
+  const now = new Date("2026-12-22T00:00:00Z");
+
+  const preview = pruneBackups(directory, {
+    retentionDays: 30,
+    keep: 2,
+    now,
+  });
+  assert.deepEqual(preview.candidates, names.slice(0, 2).reverse());
+  assert.ok(names.every((name) => existsSync(join(directory, name))));
+
+  const applied = pruneBackups(directory, {
+    retentionDays: 30,
+    keep: 2,
+    apply: true,
+    now,
+  });
+  assert.deepEqual(applied.candidates, names.slice(0, 2).reverse());
+  assert.ok(names.slice(0, 2).every((name) => !existsSync(join(directory, name))));
+  assert.ok(names.slice(2).every((name) => existsSync(join(directory, name))));
+  assert.ok(existsSync(unrelated));
+});
+
+test("backup pruning rejects unsafe or unverified managed paths", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "offersignal-prune-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const now = new Date("2026-12-22T00:00:00Z");
+  const future = join(directory, "offersignal-20270101T000000Z.sqlite");
+  createDatabase(future, "Future");
+  assert.throws(
+    () => pruneBackups(directory, { retentionDays: 30, now }),
+    /future timestamp/,
+  );
+  rmSync(future);
+
+  const invalidDate = join(directory, "offersignal-20261340T000000Z.sqlite");
+  writeFileSync(invalidDate, "not reached");
+  assert.throws(
+    () => pruneBackups(directory, { retentionDays: 30, now }),
+    /Invalid managed backup timestamp/,
+  );
+  rmSync(invalidDate);
+
+  const invalid = join(directory, "offersignal-20261221T000000Z.sqlite");
+  writeFileSync(invalid, "not sqlite");
+  assert.throws(
+    () => pruneBackups(directory, { retentionDays: 30, now }),
+    /Could not verify SQLite database/,
+  );
+  rmSync(invalid);
+
+  const target = join(directory, "target.sqlite");
+  createDatabase(target, "Target");
+  symlinkSync(target, join(directory, "offersignal-20261220T000000Z.sqlite"));
+  assert.throws(
+    () => pruneBackups(directory, { retentionDays: 30, now }),
+    /not a regular file/,
   );
 });

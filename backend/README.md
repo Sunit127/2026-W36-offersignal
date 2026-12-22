@@ -43,6 +43,22 @@ npm run db:backup -- \
   ../backups/offersignal-$(date -u +%Y%m%dT%H%M%SZ).sqlite
 ```
 
+Enforce backup retention separately from saved-result expiry. The prune command
+recognizes only the exact timestamped names above, verifies the newest
+protected copies before selecting older ones, preserves at least `--keep`
+copies, rejects symlinks and suspicious future timestamps, and is a dry run
+unless `--apply` is present:
+
+```bash
+npm run db:prune -- ../backups --retention-days 35 --keep 3
+npm run db:prune -- ../backups --retention-days 35 --keep 3 --apply
+```
+
+Schedule the apply form only after reviewing a dry run and monitoring its exit
+status. The command ignores unrelated filenames and does not manage off-host
+replicas; apply equivalent retention to encrypted replicas through the storage
+provider. Keep at least one independently tested off-host recovery point.
+
 Test restores on a non-production copy first. For an actual restore, stop the Node process, confirm that no process has the database open, and ensure a clean SQLite shutdown has removed `-wal`/`-shm` sidecars. The restore command requires an explicit acknowledgement, verifies the incoming backup, and retains a verified timestamped safety copy of the current database:
 
 ```bash
