@@ -11,7 +11,8 @@
     "smoke": "bash scripts/smoke.sh",
     "test:browser": "playwright test",
     "verify": "npm run check && npm test && npm run build && npm run smoke",
-    "backend-test": "npm --prefix backend test"
+    "backend-test": "npm --prefix backend test",
+    "deploy:check": "npm --prefix backend run deploy:check --"
   },
   "engines": {
     "node": ">=20"

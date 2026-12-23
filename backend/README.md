@@ -31,6 +31,26 @@ share the same database volume. Keep a trusted-edge limit as the first line of
 defense for high-volume or multi-host deployments; SQLite is not a distributed
 denial-of-service shield.
 
+## Deployment check
+
+After every host, CDN, proxy, API-origin, or security-policy change, run the
+deployment audit against the public URLs:
+
+```bash
+npm run deploy:check -- \
+  --static-url https://offersignal.example \
+  --api-url https://api.offersignal.example
+```
+
+It fails unless the live client has the expected CSP, framing, MIME, referrer,
+cross-origin, HSTS, and cache controls; `config.js` points at the tested API;
+the service worker is not served from a long-lived cache; `/healthz` and
+`/readyz` succeed with hardened API headers; and CORS accepts the exact client
+origin without reflecting an unrelated origin. `--allow-http` exists only for
+loopback smoke environments and cannot waive HTTPS for a remote host. Run this
+from outside the production network as well as from the operator environment,
+because CDN and edge policies can differ by route or point of presence.
+
 ## Backup and restore
 
 Retention cleanup runs in-process every hour by default and also during relevant requests. Monitor database size; multi-process deployments may run the idempotent cleanup in each worker. The administration tool uses Node's SQLite online backup API, validates integrity, schema, migration state, and stored JSON, removes short-lived rate-limit buckets from the copy, writes through an atomic temporary file, refuses to overwrite an existing backup, and restricts new backup files to mode `0600`:
