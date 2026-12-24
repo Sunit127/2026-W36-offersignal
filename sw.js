@@ -1,5 +1,5 @@
 const CACHE_PREFIX = 'offersignal-';
-const CACHE = `${CACHE_PREFIX}v10`;
+const CACHE = `${CACHE_PREFIX}v11`;
 const ASSETS = [
   './',
   './index.html',
@@ -23,22 +23,26 @@ const SHELL_PATHS = new Set([
   new URL('./index.html', self.location.href).pathname,
 ]);
 
-function isAppRequest(request) {
-  const url = new URL(request.url);
-  return (
-    url.origin === APP_ORIGIN
-    && (url.protocol === 'http:' || url.protocol === 'https:')
-  );
+function canCache(response) {
+  const policy = response.headers.get('Cache-Control') || '';
+  return response.status === 200 && response.type === 'basic'
+    && !response.redirected && !/\b(no-store|private)\b/i.test(policy);
+}
+
+async function installShell() {
+  const entries = await Promise.all(ASSETS.map(async (asset) => {
+    const request = new Request(new URL(asset, self.location.href), { redirect: 'error' });
+    const response = await fetch(request);
+    if (!canCache(response)) throw new Error('Static asset is not cacheable');
+    return [request, response];
+  }));
+  const cache = await caches.open(CACHE);
+  await Promise.all(entries.map(([request, response]) => cache.put(request, response)));
+  await self.skipWaiting();
 }
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE)
-      .then((cache) => cache.addAll(ASSETS))
-      .then(() => {
-        self.skipWaiting();
-      }),
-  );
+  event.waitUntil(installShell());
 });
 
 self.addEventListener('activate', (event) => {
@@ -53,51 +57,40 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+async function offlineAsset(key, navigation) {
+  const cache = await caches.open(CACHE);
+  const cached = await cache.match(key);
+  if (cached) return cached;
+  if (navigation) return cache.match(new URL('./index.html', self.location.href));
+}
+
 self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET' || !isAppRequest(event.request)) {
-    return;
-  }
-
   const url = new URL(event.request.url);
-  const isStaticAsset = ASSET_PATHS.has(url.pathname);
-  const isAppNavigation = event.request.mode === 'navigate'
-    && SHELL_PATHS.has(url.pathname);
-
-  // Keep dynamic/API routes and unrelated same-origin paths out of this cache.
-  if (!isStaticAsset && !isAppNavigation) {
+  // Leave API routes and unrelated paths to the network.
+  if (event.request.method !== 'GET' || url.origin !== APP_ORIGIN || !ASSET_PATHS.has(url.pathname)) {
     return;
   }
 
-  const cacheKey = new Request(new URL(url.pathname, APP_ORIGIN));
+  const navigation = event.request.mode === 'navigate' && SHELL_PATHS.has(url.pathname);
+  const key = new URL(url.pathname, APP_ORIGIN);
 
-  // Prefer the current deployment while online, then use the scoped app-shell
-  // cache when the network is unavailable. This prevents installed clients
-  // from remaining indefinitely on stale safety or privacy guidance.
   event.respondWith((async () => {
     let response;
     try {
       response = await fetch(event.request);
     } catch {
-      const cached = await caches.match(cacheKey);
-      if (cached) {
-        return cached;
-      }
-      if (isAppNavigation) {
-        return (await caches.match(new URL('./index.html', self.location.href).pathname))
-          || Response.error();
-      }
-      return Response.error();
+      return (await offlineAsset(key, navigation)) || Response.error();
     }
 
-    if (response.ok && response.type === 'basic') {
+    // Keep redirects, query variants and private responses out of the canonical shell.
+    if (!url.search && canCache(response)) {
       try {
         const cache = await caches.open(CACHE);
-        await cache.put(cacheKey, response.clone());
+        await cache.put(key, response.clone());
       } catch {
         // A cache quota failure must not hide a valid network response.
       }
     }
-
     return response;
   })());
 });

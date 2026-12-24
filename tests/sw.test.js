@@ -1,28 +1,42 @@
-import test from "node:test";
-import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 
-const serviceWorker = await readFile(new URL("../sw.js", import.meta.url), "utf8");
+const source = await readFile(new URL('../sw.js', import.meta.url), 'utf8');
 
-test("service worker refreshes the scoped app shell online and falls back offline", () => {
-  assert.match(serviceWorker, /self\.location\.origin/);
-  assert.match(serviceWorker, /response\.ok/);
-  assert.match(serviceWorker, /response\.type === ['"]basic['"]/);
-  assert.match(serviceWorker, /event\.request\.mode === ['"]navigate['"]/);
-  assert.match(serviceWorker, /Response\.error\(\)/);
-  assert.match(serviceWorker, /dynamic\/API routes/);
-  assert.match(serviceWorker, /CACHE_PREFIX}v10/);
-  assert.match(serviceWorker, /'\.\/config\.js'/);
+function worker() {
+  const listeners = {};
+  const self = {
+    location: new URL('https://example.org/client/sw.js'),
+    addEventListener(name, handler) { listeners[name] = handler; },
+  };
+  const canCache = runInNewContext(source + '\ncanCache', { self, URL });
+  return { ...listeners, canCache };
+}
 
-  const networkAttempt = serviceWorker.indexOf("await fetch(event.request)");
-  const cacheFallback = serviceWorker.indexOf("await caches.match(cacheKey)");
-  assert.ok(networkAttempt >= 0);
-  assert.ok(cacheFallback > networkAttempt);
+test('API calls, other origins, unlisted paths and writes bypass the worker', () => {
+  const { fetch } = worker();
+  for (const [method, url] of [
+    ['GET', 'https://example.org/client/api/v1/results'],
+    ['GET', 'https://example.org/app.js'],
+    ['GET', 'https://other.example/client/app.js'],
+    ['POST', 'https://example.org/client/'],
+  ]) {
+    fetch({ request: { method, url }, respondWith: () => assert.fail(url) });
+  }
 });
 
-test("service worker cleanup preserves unrelated origin caches", () => {
-  assert.match(
-    serviceWorker,
-    /key\.startsWith\(CACHE_PREFIX\) && key !== CACHE/,
-  );
+test('only complete public responses can refresh the shell', () => {
+  const response = {
+    type: 'basic', status: 200, redirected: false, headers: new Headers(),
+  };
+  const { canCache } = worker();
+  assert.ok(canCache(response));
+  assert.ok(!canCache({ ...response, redirected: true }));
+  assert.ok(!canCache({ ...response, status: 206 }));
+  assert.ok(!canCache({ ...response, type: 'opaque' }));
+  for (const policy of ['public, no-store', 'Private, max-age=60']) {
+    assert.ok(!canCache({ ...response, headers: new Headers({ 'Cache-Control': policy }) }));
+  }
 });

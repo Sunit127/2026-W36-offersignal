@@ -49,6 +49,15 @@ npm --prefix backend audit --audit-level=high
 
 The live API check starts the Node service on `127.0.0.1:8787`, waits for `/readyz`, stores a result summary, verifies raw message text is absent, fetches it by ID, deletes it, and confirms it is gone. The CI job is a guardrail, not a security guarantee; keep the default local-only mode, restrict CORS, and protect the SQLite volume in production.
 
+## Offline verification
+
+Run `npx playwright install chromium` and `npm run test:browser`. The offline
+tests install the real worker, seed an unrelated cache, disconnect Chromium,
+reload and run the sample. They also check that a query variant cannot replace
+the offline configuration. Serve the shell at stable public URLs. Redirects,
+private or no-store responses, and failed downloads prevent a new installation.
+Use a dedicated origin for each app because scripts on one origin share storage.
+
 ## Static deployment security
 
 `npm run build` copies `_headers` into `dist/`. Static platforms that support
