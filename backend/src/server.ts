@@ -292,6 +292,16 @@ export function migrate(db: any) {
   }
 }
 
+function rateLimitSalt(db: any): Uint8Array {
+  const salt = db.prepare(
+    "SELECT salt FROM rate_limit_config WHERE id=1",
+  ).get()?.salt;
+  if (!(salt instanceof Uint8Array) || salt.length !== 32) {
+    throw new Error("Rate-limit configuration is unavailable");
+  }
+  return salt;
+}
+
 export function checkRateLimit(
   db: any,
   clientKey: string,
@@ -301,13 +311,7 @@ export function checkRateLimit(
 ) {
   const windowStart = now - (now % WINDOW_MS);
   const retryAfter = Math.max(1, Math.ceil((windowStart + WINDOW_MS - now) / 1000));
-  const salt = db.prepare(
-    "SELECT salt FROM rate_limit_config WHERE id=1",
-  ).get()?.salt;
-  if (!(salt instanceof Uint8Array) || salt.length !== 32) {
-    throw new Error("Rate-limit configuration is unavailable");
-  }
-  const clientHash = createHmac("sha256", Buffer.from(salt))
+  const clientHash = createHmac("sha256", Buffer.from(rateLimitSalt(db)))
     .update(clientKey)
     .digest();
 
@@ -366,24 +370,38 @@ export function checkDatabaseReadiness(db: any) {
     throw new Error("SQLite quick_check failed");
   }
 
-  let transactionStarted = false;
+  // A synchronous lock wait also stalls liveness and unrelated requests.
+  const previousTimeout = db.prepare("PRAGMA busy_timeout").get().timeout;
+  db.exec("PRAGMA busy_timeout=100");
   try {
     db.exec("BEGIN IMMEDIATE");
-    transactionStarted = true;
-    const salt = db.prepare(
-      "SELECT salt FROM rate_limit_config WHERE id=1",
-    ).get()?.salt;
-    if (!(salt instanceof Uint8Array) || salt.length !== 32) {
-      throw new Error("Rate-limit configuration is unavailable");
-    }
-    const updated = db.prepare(
-      "UPDATE schema_migrations SET applied_at=applied_at WHERE version=2",
-    ).run();
-    if (updated.changes !== 1) {
+  } finally {
+    db.exec(`PRAGMA busy_timeout=${previousTimeout}`);
+  }
+
+  try {
+    rateLimitSalt(db);
+    const versions = db.prepare(
+      "SELECT COUNT(*) AS count FROM schema_migrations WHERE version IN (1, 2)",
+    ).get().count;
+    if (versions !== 2) {
       throw new Error("Schema migration ledger is unavailable");
     }
+
+    // A valid SQLite file can still lack a table or reject application writes.
+    const now = new Date().toISOString();
+    const check = db.prepare(
+      "INSERT INTO checks(id,payload,created_at,expires_at) VALUES(?,?,?,?)",
+    ).run(randomUUID(), "{}", now, expiryFor(now));
+    const bucket = db.prepare(
+      "INSERT INTO rate_limit_buckets(client_hash,window_start,request_count) "
+      + "VALUES(?,?,1)",
+    ).run(randomBytes(32), 0);
+    if (check.changes !== 1 || bucket.changes !== 1) {
+      throw new Error("Database rejected probe writes");
+    }
   } finally {
-    if (transactionStarted) db.exec("ROLLBACK");
+    db.exec("ROLLBACK");
   }
 }
 

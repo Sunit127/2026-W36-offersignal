@@ -263,6 +263,60 @@ test("readiness reports database failures while liveness remains available", asy
 });
 
 
+for (const damage of [
+  "DROP TABLE checks",
+  "DROP TABLE rate_limit_buckets",
+  "ALTER TABLE checks RENAME COLUMN payload TO obsolete",
+  "DELETE FROM schema_migrations WHERE version=1",
+  "CREATE TRIGGER skip_write BEFORE INSERT ON checks BEGIN SELECT RAISE(IGNORE); END",
+    "UPDATE rate_limit_config SET salt=42",
+]) {
+  test(`readiness rejects incomplete storage: ${damage}`, async (t) => {
+    const db = new DatabaseSync(":memory:");
+    migrate(db);
+    const server = createServerForDb(db);
+    t.after(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const base = `http://127.0.0.1:${address.port}`;
+
+    db.exec(damage);
+    const response = await fetch(base + "/readyz");
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: "database_not_ready" });
+    assert.equal((await fetch(base + "/healthz")).status, 200);
+  });
+}
+
+test("readiness bounds writer wait and rolls back both probe inserts", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "offersignal-readiness-"));
+  const path = join(directory, "busy.sqlite");
+  const writer = new DatabaseSync(path);
+  const probe = new DatabaseSync(path);
+  t.after(() => {
+    writer.close();
+    probe.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  migrate(writer);
+  migrate(probe);
+  probe.exec("PRAGMA busy_timeout=4000");
+  writer.exec("BEGIN IMMEDIATE");
+  const started = performance.now();
+  assert.throws(() => checkDatabaseReadiness(probe), /locked/);
+  assert.ok(performance.now() - started < 2000);
+  writer.exec("ROLLBACK");
+
+  checkDatabaseReadiness(probe);
+  assert.equal(probe.prepare("PRAGMA busy_timeout").get()?.timeout, 4000);
+  assert.equal(probe.prepare("SELECT count(*) AS n FROM checks").get()?.n, 0);
+  assert.equal(probe.prepare("SELECT count(*) AS n FROM rate_limit_buckets").get()?.n, 0);
+});
+
 test("readiness requires a writable database", () => {
   const db = new DatabaseSync(":memory:");
   migrate(db);
