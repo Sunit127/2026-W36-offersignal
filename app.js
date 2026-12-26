@@ -307,7 +307,7 @@ async function shareCheck() {
     rememberTeamSave(capability.id, capability.expiresAt);
     showToast('Saved to team vault');
   } catch (error) {
-    showToast('Could not save; check remains local');
+    showToast('Team save unconfirmed. A team copy may exist even without a link.');
   } finally {
     button.disabled = false;
   }

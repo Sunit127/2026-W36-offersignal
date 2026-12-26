@@ -253,6 +253,8 @@ export function migrate(db: any) {
       db.exec("ALTER TABLE checks ADD COLUMN expires_at TEXT");
     }
 
+    // Rebuild on upgrade or restore before backfill and request-time cleanup.
+    db.exec("CREATE INDEX IF NOT EXISTS checks_expiry_idx ON checks(expires_at)");
     const legacyRows = db.prepare(
       "SELECT id,created_at FROM checks WHERE expires_at IS NULL",
     ).all();
@@ -457,9 +459,9 @@ function validateInput(input: any) {
   // Reject unknown keys so future client changes cannot silently broaden the
   // privacy contract or persist data that was not explicitly reviewed.
   const allowedKeys = new Set(["label", "channel", "score", "level", "matches", "actions"]);
-  const unknownKey = Object.keys(input).find((key) => !allowedKeys.has(key));
-  if (unknownKey) {
-    throw new ValidationError(`unknown field: ${unknownKey}`);
+  const hasUnknownKey = Object.keys(input).some((key) => !allowedKeys.has(key));
+  if (hasUnknownKey) {
+    throw new ValidationError("unknown field");
   }
 
   if (typeof input.label !== "string" || input.label.trim().length < 1 || input.label.trim().length > 70) {
@@ -491,12 +493,14 @@ function validateInput(input: any) {
     throw new ValidationError("level does not match score");
   }
 
+  const allowedMatchKeys = new Set(["id", "title", "why"]);
   if (
     !Array.isArray(input.matches)
     || input.matches.length > 20
     || !input.matches.every((entry: any) => {
       return (
         entry &&
+        Object.keys(entry).every((key) => allowedMatchKeys.has(key)) &&
         isBoundedText(entry.id, 40) &&
         isBoundedText(entry.title, 160) &&
         isBoundedText(entry.why, 400)
@@ -506,7 +510,7 @@ function validateInput(input: any) {
     throw new ValidationError("invalid matches");
   }
 
-  const matchIds = new Set(input.matches.map((entry: any) => entry.id));
+  const matchIds = new Set(input.matches.map((entry: any) => entry.id.trim()));
   if (matchIds.size !== input.matches.length) {
     throw new ValidationError("duplicate match ids");
   }

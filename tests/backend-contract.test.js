@@ -25,7 +25,9 @@ test('team API sends only the minimal privacy-safe contract', async () => {
       channel: 'email',
       score: 12,
       level: 'low',
-      matches: [],
+      matches: [{
+        id: 'pay', title: 'Payment', why: 'Verify fees', message: 'private raw message',
+      }],
       actions: ['Verify independently.'],
       message: 'private raw message',
       senderEmail: 'private@example.com',
@@ -41,6 +43,7 @@ test('team API sends only the minimal privacy-safe contract', async () => {
 
   const sent = JSON.parse(request.init.body);
   assert.equal(request.url, 'https://example.test/api/v1/checks');
+  assert.deepEqual(sent.matches, [{ id: 'pay', title: 'Payment', why: 'Verify fees' }]);
   assert.deepEqual(Object.keys(sent), [
     'label',
     'channel',
@@ -51,6 +54,9 @@ test('team API sends only the minimal privacy-safe contract', async () => {
   ]);
   assert.equal(capability.id, '00000000-0000-4000-8000-000000000001');
   assert.ok(request.init.signal instanceof AbortSignal);
+  assert.equal(request.init.redirect, 'error');
+  assert.equal(request.init.credentials, 'omit');
+  assert.equal(request.init.cache, 'no-store');
 });
 
 test('team API rejects already-expired capabilities', async () => {
@@ -116,4 +122,32 @@ test('validation focus respects reduced-motion preferences', () => {
     app,
     /behavior: prefersReducedMotion\.matches \? ['"]auto['"] : ['"]smooth['"]/,
   );
+});
+
+test('team requests keep the deadline active while reading JSON', async (t) => {
+  let deadline;
+  const timer = {};
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    assert.equal(delay, 10_000);
+    deadline = callback;
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (handle) => {
+    if (handle === timer) deadline = undefined;
+  });
+
+  const stalled = async (_, { signal }) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      assert.ok(deadline, 'deadline cleared before reading the body');
+      deadline();
+      signal.throwIfAborted();
+    },
+  });
+  const api = 'https://example.test';
+  await assert.rejects(createTeamCheck(api, {}, stalled), { name: 'AbortError' });
+  assert.equal(deadline, undefined);
+  await assert.rejects(getTeamCheck(api, '00000000-0000-4000-8000-000000000001', stalled), { name: 'AbortError' });
+  assert.equal(deadline, undefined);
 });

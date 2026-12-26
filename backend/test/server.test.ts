@@ -172,6 +172,17 @@ test("health and privacy-preserving create/fetch", async (t) => {
   assert.equal(unknown.status, 400);
 
   // Nested summaries must fail closed instead of being silently truncated.
+  const match = { id: "pay", title: "Payment", why: "Verify fees" };
+  for (const extra of [{ "": "private" }, { matches: [{ ...match, message: "private" }] }]) {
+    const rejected = await fetch(`${base}/api/v1/checks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...payload, ...extra }),
+    });
+    assert.equal(rejected.status, 400);
+    assert.doesNotMatch(await rejected.text(), /private/);
+  }
+
   const oversizedMatch = await fetch(`${base}/api/v1/checks`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -207,21 +218,21 @@ test("health and privacy-preserving create/fetch", async (t) => {
     error: "level does not match score",
   });
 
-  const duplicateMatches = await fetch(`${base}/api/v1/checks`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      ...payload,
-      matches: [
-        { id: "urgency", title: "Urgency", why: "Pressure to act." },
-        { id: "urgency", title: "Urgency again", why: "Repeated signal." },
-      ],
-    }),
-  });
-  assert.equal(duplicateMatches.status, 400);
-  assert.deepEqual(await duplicateMatches.json(), {
-    error: "duplicate match ids",
-  });
+  for (const repeatedId of ["urgency", " urgency "]) {
+    const duplicateMatches = await fetch(`${base}/api/v1/checks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...payload,
+        matches: [
+          { id: "urgency", title: "Urgency", why: "Pressure to act." },
+          { id: repeatedId, title: "Urgency again", why: "Repeated signal." },
+        ],
+      }),
+    });
+    assert.equal(duplicateMatches.status, 400);
+    assert.deepEqual(await duplicateMatches.json(), { error: "duplicate match ids" });
+  }
 
   const expiredId = "00000000-0000-4000-8000-000000000001";
   db.prepare(
@@ -544,4 +555,22 @@ test("idle retention cleanup removes expired summaries", async (t) => {
     ),
     undefined,
   );
+});
+
+test("existing checks gain indexed expiry cleanup", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  migrate(db);
+  db.exec(`
+    DROP INDEX IF EXISTS checks_expiry_idx;
+    INSERT INTO checks VALUES('expired', '{}', '1999-01-01', '2000-01-01');
+    INSERT INTO checks VALUES('live', '{}', '2026-01-01', '2099-01-01');
+  `);
+  migrate(db);
+  migrate(db);
+  assert.deepEqual(db.prepare("SELECT id FROM checks").all().map(row => row.id), ["live"]);
+  const steps = db.prepare(
+    "EXPLAIN QUERY PLAN DELETE FROM checks WHERE expires_at IS NOT NULL AND expires_at <= ?",
+  ).all(new Date().toISOString());
+  assert.ok(steps.some(row => String(row.detail).includes("SEARCH checks USING INDEX checks_expiry_idx")));
 });

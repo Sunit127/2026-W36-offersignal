@@ -5,12 +5,22 @@ function checksEndpoint(apiBase) {
   return `${apiBase.replace(/\/$/, '')}/api/v1/checks`;
 }
 
-async function fetchWithTimeout(input, init = {}, fetchImpl = globalThis.fetch) {
+async function fetchWithTimeout(input, init, fetchImpl) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), NETWORK_TIMEOUT_MS);
 
   try {
-    return await fetchImpl(input, { ...init, signal: controller.signal });
+    // Never replay an opt-in submission or a bearer request at a redirect target.
+    const response = await fetchImpl(input, {
+      ...init,
+      redirect: 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    // Fetch resolves at headers. Keep the deadline through the last body byte.
+    const data = response.ok && init.method !== 'DELETE' ? await response.json() : null;
+    return { status: response.status, ok: response.ok, data };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -33,7 +43,15 @@ export async function createTeamCheck(apiBase, result, fetchImpl = globalThis.fe
     matches,
     actions,
   } = result;
-  const privacySafe = { label, channel, score, level, matches, actions };
+  // Project nested summaries too, even when a future rule adds source metadata.
+  const privacySafe = {
+    label,
+    channel,
+    score,
+    level,
+    matches: matches?.map(({ id, title, why }) => ({ id, title, why })),
+    actions,
+  };
   const response = await fetchWithTimeout(
     checksEndpoint(apiBase),
     {
@@ -48,7 +66,7 @@ export async function createTeamCheck(apiBase, result, fetchImpl = globalThis.fe
     throw new Error('Server rejected the result');
   }
 
-  const data = await response.json();
+  const { data } = response;
   const expiresAt = Date.parse(data?.expiresAt);
   if (
     typeof data?.id !== 'string'
@@ -66,7 +84,7 @@ export async function createTeamCheck(apiBase, result, fetchImpl = globalThis.fe
 export async function getTeamCheck(apiBase, id, fetchImpl = globalThis.fetch) {
   const response = await fetchWithTimeout(
     teamCheckUrl(apiBase, id),
-    {},
+    { method: 'GET' },
     fetchImpl,
   );
   if (response.status === 404) {
@@ -75,7 +93,7 @@ export async function getTeamCheck(apiBase, id, fetchImpl = globalThis.fetch) {
   if (!response.ok) {
     throw new Error('Could not retrieve the team result');
   }
-  return response.json();
+  return response.data;
 }
 
 export async function deleteTeamCheck(apiBase, id, fetchImpl = globalThis.fetch) {
