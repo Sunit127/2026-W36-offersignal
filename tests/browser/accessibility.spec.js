@@ -107,6 +107,7 @@ test('a redirect cannot forward a team submission or report success', async ({ p
   }));
   await page.goto('/');
   await page.getByRole('button', { name: 'Try a safe sample' }).click();
+  await expect(page.locator('#result-name')).toBeFocused();
   await page.locator('#share-check').press('Enter');
   await expect(page.locator('#toast')).toContainText('may exist');
   await expect(page.locator('#share-check')).toBeEnabled();

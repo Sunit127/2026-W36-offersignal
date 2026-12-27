@@ -24,12 +24,20 @@ export function analyzeOffer(input){
 function normalizeSavedCheck(value) {
   if (!isSavedCheck(value)) return null;
 
-  // Local saves still contain the original message. Re-run the deterministic
-  // rules before rendering so imported/tampered derived fields cannot become
-  // an authoritative-looking result. Privacy-reduced exports are intentionally
-  // allowed through with messageOmitted=true because their source is gone.
-  if (typeof value.message !== "string" || value.messageOmitted === true) {
-    return value;
+  // A reduced export has no source to recheck. Keep only snapshot fields,
+  // including inside matches, so unknown metadata cannot reach the next export.
+  if (value.messageOmitted === true) {
+    if (value.message !== undefined || value.senderEmail !== undefined) return null;
+    const {
+      id, createdAt, label, channel, applied, interviewed, verified,
+      score, level, title, summary, matches, actions, senderEmailOmitted,
+    } = value;
+    return {
+      id, createdAt, label, channel, applied, interviewed, verified,
+      score, level, title, summary, actions,
+      matches: matches.map(({ id, title, why }) => ({ id, title, why })),
+      messageOmitted: true, senderEmailOmitted,
+    };
   }
 
   try {
@@ -71,18 +79,31 @@ function isSavedCheck(value) {
   if (typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))) return false;
   return value.id === undefined || (typeof value.id === 'string' && value.id.length <= 100);
 }
-export function safeParse(raw) {
+export const HISTORY_LIMIT = 30;
+
+export function safeParse(raw, { strict = false } = {}) {
+  let value;
   try {
-    const data = JSON.parse(raw);
-    const candidates = Array.isArray(data)
-      ? data
-      : data && Array.isArray(data.checks)
-        ? data.checks
-        : null;
-    return Array.isArray(candidates) ? candidates.slice(0, 30).map(normalizeSavedCheck).filter(Boolean) : [];
+    value = JSON.parse(raw);
   } catch {
+    if (strict) throw new TypeError('Invalid history JSON');
     return [];
   }
+
+  const candidates = Array.isArray(value) ? value : value?.checks;
+  if (!Array.isArray(candidates)) {
+    if (strict) throw new TypeError('Expected a list of checks');
+    return [];
+  }
+  if (strict && candidates.length > HISTORY_LIMIT) {
+    throw new RangeError('History limit is 30 checks. Choose a smaller file.');
+  }
+
+  const items = candidates.slice(0, HISTORY_LIMIT).map(normalizeSavedCheck).filter(Boolean);
+  if (strict && items.length !== candidates.length) {
+    throw new TypeError('Invalid saved check');
+  }
+  return items;
 }
 
 export const MAX_IMPORT_BYTES = 1024 * 1024;

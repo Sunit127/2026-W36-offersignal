@@ -99,6 +99,14 @@ dependencies automatically.
 
 No secrets or configuration are needed. `.env.example` only documents the optional smoke-test port.
 
+## Local history recovery
+
+This browser holds up to 30 checks. When the list is full, export your history and remove entries before saving more. Both manual saves and imports preserve existing records at capacity. Import a JSON export of up to 1 MiB. All entries must validate and fit together. A failed import leaves the stored list intact. Importing a duplicate creates a separate copy.
+
+If a delete button refers to an older list, the app refreshes the saved cards and asks you to review them. Simultaneous writes across tabs can still race because localStorage has no transaction spanning a read and a write. If history is unreadable, preserve a copy before clearing it. Clear removes all local entries. You can then import a valid backup. OfferSignal exports restore summaries only.
+
+OfferSignal exports omit the source message and sender address. Labels, findings and actions are visible in exports. Imported snapshots can contain text supplied by the file author. The app labels them, disables checklist copying and team submission, and drops unknown fields. Reanalyze the original message to generate current guidance. Treat the score as a prompt for independent verification.
+
 ## Validation, errors, and accessibility
 
 Offer labels, email format, and message length are validated. JSON imports are rejected before reading when they exceed 1 MiB. Helpful errors use an alert region. Results use a live region, keyboard focus is visible, fields and groups have labels, and the interface does not depend on color alone. Layouts adapt to narrow screens.

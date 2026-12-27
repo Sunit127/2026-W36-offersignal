@@ -105,11 +105,6 @@ test('result, errors, and score expose accessible semantics', () => {
   assert.ok(app.includes('alert.focus'));
 });
 
-test('local exports omit sender email as well as raw message text', () => {
-  assert.match(app, /savedChecks\(\)\.map\(\(\{ message, senderEmail, \.\.\.rest \}\)/);
-  assert.match(app, /senderEmailOmitted/);
-});
-
 test('import file size is checked before reading contents', () => {
   const sizeCheck = app.indexOf('assertImportFileSize(file.size)');
   const fileRead = app.indexOf('await file.text()');

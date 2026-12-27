@@ -1,5 +1,6 @@
 import {
   analyzeOffer,
+  HISTORY_LIMIT,
   assertImportFileSize,
   safeParse,
 } from './logic.js';
@@ -16,6 +17,7 @@ const TEAM_SAVE_KEY = 'offersignal-active-team-save-v1';
 const API_BASE = globalThis.OFFERSIGNAL_API_BASE || '';
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let currentResult = null;
+let teamSavePending = false;
 let teamSave = null;
 
 function rememberTeamSave(id, expiresAt) {
@@ -157,6 +159,10 @@ function clearTeamSave() {
 
 function renderResult(result) {
   currentResult = result;
+  const snapshot = result.messageOmitted === true;
+  $('#snapshot-warning').hidden = !snapshot;
+  $('#share-check').disabled = snapshot || teamSavePending;
+  $('#copy-checklist').disabled = snapshot;
 
   $('#empty-output').hidden = true;
   $('#output').hidden = false;
@@ -214,27 +220,51 @@ function renderResult(result) {
 
 function savedChecks() {
   try {
-    return safeParse(localStorage.getItem(STORAGE_KEY) || '[]');
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return { raw, items: safeParse(raw ?? '[]', { strict: true }) };
   } catch {
-    showToast('Saved checks unavailable');
-    return [];
+    showToast('Cannot read saved checks. Check browser storage.');
+    return null;
   }
 }
 
-function saveChecks(items) {
+function saveChecks(items, message) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-    renderSavedChecks();
-    return true;
   } catch {
-    showToast('Could not save: browser storage is unavailable');
-    return false;
+    showToast('Could not save: check browser storage and free space.');
+    return;
   }
+  renderSavedChecks();
+  showToast(message);
+}
+
+function addToHistory(additions, message) {
+  const history = savedChecks();
+  if (!history) return;
+  if (history.items.length + additions.length > HISTORY_LIMIT) {
+    showToast('History limit is 30 checks. Export and remove some before adding more.');
+    return;
+  }
+
+  const ids = new Set(history.items.map((item) => item.id).filter(Boolean));
+  const entries = additions.map((item) => {
+    const id = item.id && !ids.has(item.id) ? item.id : crypto.randomUUID();
+    ids.add(id);
+    return { ...item, id };
+  });
+  saveChecks([...entries, ...history.items], message);
 }
 
 function renderSavedChecks() {
-  const checks = savedChecks();
+  const history = savedChecks();
+  const checks = history?.items;
   const wrapper = $('#saved-list');
+
+  if (!checks) {
+    wrapper.textContent = 'Saved checks unavailable. Check browser storage before making changes.';
+    return;
+  }
 
   if (!checks.length) {
     wrapper.innerHTML = '<div class="saved-empty">Nothing saved. Completed checks stay private unless you choose “Save locally.”</div>';
@@ -249,7 +279,7 @@ function renderSavedChecks() {
       card.dataset.depth = '0.7';
 
       const title = document.createElement('h3');
-      title.textContent = check.label;
+      title.textContent = check.messageOmitted ? check.label + ' (imported snapshot)' : check.label;
 
       const summary = document.createElement('p');
       summary.textContent = `${new Date(check.createdAt).toLocaleDateString()} · ${check.title} · ${check.matches.length} pattern${check.matches.length === 1 ? '' : 's'}`;
@@ -266,9 +296,16 @@ function renderSavedChecks() {
       remove.className = 'link-button danger';
       remove.textContent = 'Delete';
       remove.onclick = () => {
-        const next = savedChecks();
-        next.splice(index, 1);
-        saveChecks(next);
+        const latest = savedChecks();
+        if (!latest) return;
+        // An index is meaningful only for the list the user actually saw.
+        if (latest.raw !== history.raw) {
+          renderSavedChecks();
+          showToast('History changed. Review the refreshed list before deleting.');
+          return;
+        }
+        latest.items.splice(index, 1);
+        saveChecks(latest.items, 'Deleted from this device');
       };
 
       card.append(title, summary, open, remove);
@@ -279,7 +316,7 @@ function renderSavedChecks() {
 }
 
 async function shareCheck() {
-  if (!currentResult) {
+  if (!currentResult || currentResult.messageOmitted || teamSavePending) {
     return;
   }
 
@@ -298,6 +335,7 @@ async function shareCheck() {
   }
 
   const button = $('#share-check');
+  teamSavePending = true;
   button.disabled = true;
 
   try {
@@ -309,7 +347,8 @@ async function shareCheck() {
   } catch (error) {
     showToast('Team save unconfirmed. A team copy may exist even without a link.');
   } finally {
-    button.disabled = false;
+    teamSavePending = false;
+    button.disabled = currentResult?.messageOmitted === true;
   }
 }
 
@@ -361,12 +400,11 @@ function wireUpActions() {
       return;
     }
 
-    saveChecks([{ ...currentResult, id: crypto.randomUUID() }, ...savedChecks()].slice(0, 30));
-    showToast('Saved on this device');
+    addToHistory([currentResult], 'Saved on this device');
   };
 
   $('#copy-checklist').onclick = async () => {
-    if (!currentResult) {
+    if (!currentResult || currentResult.messageOmitted) {
       return;
     }
 
@@ -381,7 +419,13 @@ function wireUpActions() {
   };
 
   $('#export-checks').onclick = () => {
-    const exportItems = savedChecks().map(({ message, senderEmail, ...rest }) => ({ ...rest, messageOmitted: true, senderEmailOmitted: Boolean(senderEmail) }));
+    const history = savedChecks();
+    if (!history) return;
+    const exportItems = history.items.map(({ message, senderEmail, ...rest }) => ({
+      ...rest,
+      messageOmitted: true,
+      senderEmailOmitted: Boolean(senderEmail) || rest.senderEmailOmitted === true,
+    }));
 
     const blob = new Blob(
       [
@@ -411,17 +455,10 @@ function wireUpActions() {
     if (!file) return;
     try {
       assertImportFileSize(file.size);
-      const imported = safeParse(await file.text());
+      const imported = safeParse(await file.text(), { strict: true });
       if (!imported.length) throw new Error('no valid checks');
-      const existing = savedChecks();
-      const ids = new Set(existing.map((check) => check.id).filter(Boolean));
-      const additions = imported.map((check) => {
-        const id = check.id && !ids.has(check.id) ? check.id : crypto.randomUUID();
-        ids.add(id);
-        return { ...check, id };
-      });
-      saveChecks([...additions, ...existing].slice(0, 30));
-      showToast('Imported ' + additions.length + ' check' + (additions.length === 1 ? '' : 's'));
+      const suffix = imported.length === 1 ? '' : 's';
+      addToHistory(imported, 'Imported ' + imported.length + ' check' + suffix);
     } catch (error) {
       showToast(error instanceof RangeError
         ? error.message
@@ -468,8 +505,14 @@ function wireUpActions() {
 
   $('#clear-checks').onclick = () => {
     if (confirm('Delete all locally saved OfferSignal checks?')) {
-      localStorage.removeItem(STORAGE_KEY);
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        showToast('Could not clear browser storage.');
+        return;
+      }
       renderSavedChecks();
+      showToast('Cleared saved checks');
     }
   };
 }

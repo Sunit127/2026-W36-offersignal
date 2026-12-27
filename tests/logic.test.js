@@ -59,3 +59,17 @@ test('imports are byte-limited before file contents are read', () => {
   assert.throws(() => assertImportFileSize(MAX_IMPORT_BYTES + 1), /1 MiB/);
   assert.throws(() => assertImportFileSize(-1), /1 MiB/);
 });
+
+test('omission markers cannot override raw input validation', () => {
+  const check = analyzeOffer(base);
+  for (const item of [
+    { ...check, messageOmitted: true },
+    { ...check, messageOmitted: true, message: undefined },
+  ]) {
+    assert.throws(() => safeParse(JSON.stringify([item]), { strict: true }), TypeError);
+  }
+});
+
+test('strict import rejects oversized lists before truncation', () => {
+  assert.throws(() => safeParse(JSON.stringify(Array(31).fill(null)), { strict: true }), RangeError);
+});
