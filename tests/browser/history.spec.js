@@ -64,6 +64,7 @@ test('stale delete refreshes the list before any removal', async ({ page }) => {
   expect(await history(page)).toEqual(updated);
   await expect(page.locator('.saved-card')).toHaveCount(2);
   await page.locator('.saved-card').filter({ hasText: 'Original' }).getByText('Delete').click();
+  await expect(page.locator('.saved-card')).toHaveCount(1);
   expect((await history(page)).map((item) => item.id)).toEqual(['new']);
 });
 
@@ -113,4 +114,73 @@ test('a full history preserves the oldest entry on save', async ({ page }) => {
   await expect(page.locator('#toast')).toContainText('limit');
   await expect(page.locator('#toast')).toBeVisible();
   expect(await history(page)).toEqual(full);
+});
+
+test('clearing a stale list preserves additions from another tab until reviewed', async ({ page, context }) => {
+  const other = await context.newPage();
+  await other.goto('/');
+  await upload(other, [{ ...original, label: 'Second tab' }]);
+  await expect(other.locator('.saved-card')).toHaveCount(2);
+  const updated = await history(other);
+
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.locator('#clear-checks').click();
+  await expect(page.locator('#toast')).toContainText('History changed', { timeout: 1500 });
+  expect(await history(page)).toEqual(updated);
+  await expect(page.locator('.saved-card')).toHaveCount(2);
+
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.locator('#clear-checks').click();
+  await expect(page.locator('.saved-card')).toHaveCount(0);
+  expect(await history(other)).toBeNull();
+});
+
+test('a save waits for another tab and merges its committed entry', async ({ page, context }) => {
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.evaluate((key) => new Promise((ready) => {
+    navigator.locks.request(key, () => new Promise((release) => {
+      window.releaseHistory = release;
+      ready();
+    }));
+  }), key);
+
+  await page.locator('#sample-button').click();
+  await expect(page.locator('#result-name')).toBeFocused();
+  await page.locator('#save-check').press('Enter');
+  await expect.poll(() => page.evaluate(async (key) => {
+    const { pending } = await navigator.locks.query();
+    return pending.some((lock) => lock.name === key);
+  }, key), { timeout: 2000 }).toBe(true);
+  expect(await history(other)).toEqual([original]);
+  await other.evaluate(({ key, original }) => {
+    localStorage.setItem(key, JSON.stringify([{ ...original, id: 'other' }, original]));
+    window.releaseHistory();
+  }, { key, original });
+  await expect(page.locator('.saved-card')).toHaveCount(3);
+  const items = await history(page);
+  expect(items.slice(1).map((item) => item.id)).toEqual(['other', 'original']);
+});
+
+test('a rejected lock never falls back to an unprotected import', async ({ page }) => {
+  await page.evaluate(() => {
+    navigator.locks.request = async () => { throw new DOMException('Busy', 'AbortError'); };
+  });
+  await upload(page, [original]);
+  await expect(page.locator('#toast')).toContainText('try again', { timeout: 1500 });
+  expect(await history(page)).toEqual([original]);
+});
+
+test('browsers without Web Locks can still import and clear unreadable history', async ({ page }) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
+  await page.reload();
+  await upload(page, [original]);
+  await expect(page.locator('.saved-card')).toHaveCount(2);
+  await page.evaluate((key) => localStorage.setItem(key, '{bad'), key);
+  await page.reload();
+  await expect(page.locator('#saved-list')).toContainText('unavailable');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.locator('#clear-checks').click();
+  await expect(page.locator('.saved-empty')).toBeVisible();
+  expect(await history(page)).toBeNull();
 });

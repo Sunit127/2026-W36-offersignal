@@ -218,14 +218,62 @@ function renderResult(result) {
   }));
 }
 
+// null means an empty store. undefined means storage access failed.
+let displayedRaw;
+
 function savedChecks() {
+  let raw;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    raw = localStorage.getItem(STORAGE_KEY);
     return { raw, items: safeParse(raw ?? '[]', { strict: true }) };
   } catch {
     showToast('Cannot read saved checks. Check browser storage.');
-    return null;
+    // Keep the snapshot so a confirmed clear can recover malformed JSON.
+    return { raw, items: null };
   }
+}
+
+async function withHistoryLock(change) {
+  try {
+    if (navigator.locks) {
+      const options = typeof globalThis.AbortSignal?.timeout === 'function'
+        ? { signal: AbortSignal.timeout(5000) }
+        : {};
+      await navigator.locks.request(STORAGE_KEY, options, change);
+    } else {
+      change();
+    }
+  } catch {
+    showToast('Could not update history. Check browser storage and try again.');
+  }
+}
+
+function deleteFromHistory(expectedRaw, index) {
+  return withHistoryLock(() => {
+    const latest = savedChecks();
+    if (latest.raw === undefined) return;
+    if (latest.raw !== expectedRaw) {
+      renderSavedChecks();
+      showToast('History changed. Review the refreshed list before deleting.');
+      return;
+    }
+
+    if (index !== undefined) {
+      if (!latest.items) return;
+      latest.items.splice(index, 1);
+      saveChecks(latest.items, 'Deleted from this device');
+      return;
+    }
+
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      showToast('Could not clear browser storage.');
+      return;
+    }
+    renderSavedChecks();
+    showToast('Cleared saved checks');
+  });
 }
 
 function saveChecks(items, message) {
@@ -240,25 +288,28 @@ function saveChecks(items, message) {
 }
 
 function addToHistory(additions, message) {
-  const history = savedChecks();
-  if (!history) return;
-  if (history.items.length + additions.length > HISTORY_LIMIT) {
-    showToast('History limit is 30 checks. Export and remove some before adding more.');
-    return;
-  }
+  return withHistoryLock(() => {
+    const history = savedChecks();
+    if (!history.items) return;
+    if (history.items.length + additions.length > HISTORY_LIMIT) {
+      showToast('History limit is 30 checks. Export and remove some before adding more.');
+      return;
+    }
 
-  const ids = new Set(history.items.map((item) => item.id).filter(Boolean));
-  const entries = additions.map((item) => {
-    const id = item.id && !ids.has(item.id) ? item.id : crypto.randomUUID();
-    ids.add(id);
-    return { ...item, id };
+    const ids = new Set(history.items.map((item) => item.id).filter(Boolean));
+    const entries = additions.map((item) => {
+      const id = item.id && !ids.has(item.id) ? item.id : crypto.randomUUID();
+      ids.add(id);
+      return { ...item, id };
+    });
+    saveChecks([...entries, ...history.items], message);
   });
-  saveChecks([...entries, ...history.items], message);
 }
 
 function renderSavedChecks() {
   const history = savedChecks();
-  const checks = history?.items;
+  displayedRaw = history.raw;
+  const checks = history.items;
   const wrapper = $('#saved-list');
 
   if (!checks) {
@@ -295,18 +346,7 @@ function renderSavedChecks() {
       const remove = document.createElement('button');
       remove.className = 'link-button danger';
       remove.textContent = 'Delete';
-      remove.onclick = () => {
-        const latest = savedChecks();
-        if (!latest) return;
-        // An index is meaningful only for the list the user actually saw.
-        if (latest.raw !== history.raw) {
-          renderSavedChecks();
-          showToast('History changed. Review the refreshed list before deleting.');
-          return;
-        }
-        latest.items.splice(index, 1);
-        saveChecks(latest.items, 'Deleted from this device');
-      };
+      remove.onclick = () => deleteFromHistory(history.raw, index);
 
       card.append(title, summary, open, remove);
       initTiltForElement(card);
@@ -400,7 +440,7 @@ function wireUpActions() {
       return;
     }
 
-    addToHistory([currentResult], 'Saved on this device');
+    return addToHistory([currentResult], 'Saved on this device');
   };
 
   $('#copy-checklist').onclick = async () => {
@@ -420,7 +460,7 @@ function wireUpActions() {
 
   $('#export-checks').onclick = () => {
     const history = savedChecks();
-    if (!history) return;
+    if (!history.items) return;
     const exportItems = history.items.map(({ message, senderEmail, ...rest }) => ({
       ...rest,
       messageOmitted: true,
@@ -458,7 +498,7 @@ function wireUpActions() {
       const imported = safeParse(await file.text(), { strict: true });
       if (!imported.length) throw new Error('no valid checks');
       const suffix = imported.length === 1 ? '' : 's';
-      addToHistory(imported, 'Imported ' + imported.length + ' check' + suffix);
+      await addToHistory(imported, 'Imported ' + imported.length + ' check' + suffix);
     } catch (error) {
       showToast(error instanceof RangeError
         ? error.message
@@ -504,15 +544,9 @@ function wireUpActions() {
   };
 
   $('#clear-checks').onclick = () => {
+    const snapshot = displayedRaw;
     if (confirm('Delete all locally saved OfferSignal checks?')) {
-      try {
-        localStorage.removeItem(STORAGE_KEY);
-      } catch {
-        showToast('Could not clear browser storage.');
-        return;
-      }
-      renderSavedChecks();
-      showToast('Cleared saved checks');
+      return deleteFromHistory(snapshot);
     }
   };
 }

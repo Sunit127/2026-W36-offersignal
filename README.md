@@ -103,7 +103,9 @@ No secrets or configuration are needed. `.env.example` only documents the option
 
 This browser holds up to 30 checks. When the list is full, export your history and remove entries before saving more. Both manual saves and imports preserve existing records at capacity. Import a JSON export of up to 1 MiB. All entries must validate and fit together. A failed import leaves the stored list intact. Importing a duplicate creates a separate copy.
 
-If a delete button refers to an older list, the app refreshes the saved cards and asks you to review them. Simultaneous writes across tabs can still race because localStorage has no transaction spanning a read and a write. If history is unreadable, preserve a copy before clearing it. Clear removes all local entries. You can then import a valid backup. OfferSignal exports restore summaries only.
+If the list has changed since you opened it, deleting one entry or clearing the list refreshes the cards and asks you to review them first. To discard unreadable history, preserve a backup, reload and confirm clearing the list. You can then import a valid backup. OfferSignal exports restore summaries only.
+
+Tabs running this version take turns saving, importing and deleting on browsers with Web Locks. A queued change reads the latest list when its turn starts. If the browser rejects the lock, retry the action. Browsers without Web Locks and tabs running older versions can still overwrite simultaneous changes. Use one tab in those cases.
 
 OfferSignal exports omit the source message and sender address. Labels, findings and actions are visible in exports. Imported snapshots can contain text supplied by the file author. The app labels them, disables checklist copying and team submission, and drops unknown fields. Reanalyze the original message to generate current guidance. Treat the score as a prompt for independent verification.
 
