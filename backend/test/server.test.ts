@@ -106,9 +106,11 @@ test("health and privacy-preserving create/fetch", async (t) => {
     headers: {
       origin: "http://localhost:8080",
       "access-control-request-method": "POST",
+      "access-control-request-headers": "Content-Type, Idempotency-Key",
     },
   });
   assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get("access-control-allow-headers") || "", /idempotency-key/i);
   assert.equal(preflight.headers.get("x-content-type-options"), "nosniff");
   assert.equal(preflight.headers.get("cache-control"), "no-store");
   assert.equal(preflight.headers.get("permissions-policy"), "camera=(), geolocation=(), microphone=()");
@@ -134,12 +136,23 @@ test("health and privacy-preserving create/fetch", async (t) => {
     actions: ["Verify the employer independently."],
   };
 
-  const saved = await createTeamCheck(base, {
+  const result = {
     ...payload,
     message: "This raw message must not be uploaded.",
     senderEmail: "private@example.com",
-  });
-  assert.ok(saved.expiresAt);
+  };
+  // Simulate losing the response after SQLite has committed the summary.
+  let original: unknown;
+  await assert.rejects(createTeamCheck(base, result, async (url, init) => {
+    const response = await fetch(url, init);
+    assert.equal(response.status, 201);
+    original = await response.json();
+    throw new Error("lost response");
+  }), /lost response/);
+  const saved = await createTeamCheck(base, result);
+  assert.ok(original && typeof original === "object" && "id" in original && "expiresAt" in original);
+  assert.deepEqual(saved, { id: original.id, expiresAt: original.expiresAt });
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM checks").get()?.n, 1);
 
   const fetched = await getTeamCheck(base, saved.id);
   assert.equal(fetched.check.label, "Remote role");
@@ -248,6 +261,50 @@ test("health and privacy-preserving create/fetch", async (t) => {
 });
 
 
+test("concurrent retries are bound to one live summary", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const server = createServerForDb(db);
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const endpoint = `http://127.0.0.1:${address.port}/api/v1/checks`;
+  const key = "ab".repeat(32);
+  function post(label = "Test role", retryKey = key) {
+    return fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": retryKey },
+      body: JSON.stringify({
+        label, channel: "email", score: 12, level: "low", matches: [], actions: ["Verify."],
+      }),
+    });
+  }
+
+  const responses = await Promise.all(Array.from({ length: 4 }, () => post()));
+  const original = await responses[0].json() as { id: string };
+  assert.equal(responses[0].status, 201);
+  for (const response of responses.slice(1)) {
+    assert.equal(response.status, 201);
+    assert.deepEqual(await response.json(), original);
+  }
+  assert.deepEqual(
+    db.prepare("SELECT length(retry_hash) AS n FROM checks").all().map(row => row.n), [32],
+  );
+  const changed = await post("Other role");
+  assert.equal(changed.status, 409);
+  assert.equal((await changed.text()).includes(original.id), false);
+  assert.equal((await post("Test role", "short")).status, 400);
+  assert.equal((await fetch(endpoint + "/" + original.id, { method: "DELETE" })).status, 204);
+  const fresh = await (await post()).json() as { id: string };
+  assert.notEqual(fresh.id, original.id);
+  db.exec("UPDATE checks SET expires_at='2000-01-01'");
+  const replacement = await (await post()).json() as { id: string };
+  assert.notEqual(replacement.id, fresh.id);
+});
+
 test("readiness reports database failures while liveness remains available", async (t) => {
   const db = new DatabaseSync(":memory:");
   migrate(db);
@@ -276,6 +333,7 @@ test("readiness reports database failures while liveness remains available", asy
 
 for (const damage of [
   "DROP TABLE checks",
+  "DROP INDEX checks_retry_idx",
   "DROP TABLE rate_limit_buckets",
   "ALTER TABLE checks RENAME COLUMN payload TO obsolete",
   "DELETE FROM schema_migrations WHERE version=1",
@@ -563,8 +621,8 @@ test("existing checks gain indexed expiry cleanup", (t) => {
   migrate(db);
   db.exec(`
     DROP INDEX IF EXISTS checks_expiry_idx;
-    INSERT INTO checks VALUES('expired', '{}', '1999-01-01', '2000-01-01');
-    INSERT INTO checks VALUES('live', '{}', '2026-01-01', '2099-01-01');
+    INSERT INTO checks(id,payload,created_at,expires_at) VALUES('expired', '{}', '1999-01-01', '2000-01-01');
+    INSERT INTO checks(id,payload,created_at,expires_at) VALUES('live', '{}', '2026-01-01', '2099-01-01');
   `);
   migrate(db);
   migrate(db);

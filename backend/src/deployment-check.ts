@@ -228,7 +228,13 @@ export async function auditDeployment(
   const configResponse = await fetchChecked(fetchImpl, staticUrl + "/config.js");
   requireStatus(configResponse, [200], "Client configuration");
   const configSource = await configResponse.text();
-  const match = configSource.match(/\bapiBase\s*:\s*(['"])(.*?)\1/);
+  // Accept the shipped fallback or a direct assignment. Never execute remote JS.
+  const assignment = configSource.split(/\r?\n/)
+    .filter(line => !line.trimStart().startsWith("//"))
+    .join("\n").trim();
+  const match = assignment.match(
+    /^globalThis\.OFFERSIGNAL_API_BASE\s*=\s*(?:globalThis\.OFFERSIGNAL_API_BASE\s*\|\|\s*)?(['"])([^'"\s]*)\1\s*;?$/,
+  );
   const configured = (match?.[2] || "").replace(/\/+$/, "");
   if (configured !== apiUrl) {
     throw new DeploymentCheckError(
@@ -252,7 +258,7 @@ export async function auditDeployment(
   const preflightHeaders = {
     Origin: staticOrigin,
     "Access-Control-Request-Method": "POST",
-    "Access-Control-Request-Headers": "Content-Type",
+    "Access-Control-Request-Headers": "Content-Type, Idempotency-Key",
   };
   const preflight = await fetchChecked(fetchImpl, apiUrl + "/api/v1/checks", {
     method: "OPTIONS",
@@ -272,7 +278,7 @@ export async function auditDeployment(
   );
   requireTokens(
     preflight.headers.get("access-control-allow-headers") || "",
-    ["content-type"],
+    ["content-type", "idempotency-key"],
     "API CORS headers",
   );
 

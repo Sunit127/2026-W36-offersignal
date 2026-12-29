@@ -107,6 +107,20 @@ export function verifyDatabase(databasePath: string): Verification {
       }
     }
 
+    // Older backups gain retry support at startup. For v3 require the
+    // live conflict target without performing any writes.
+    if (database.prepare("SELECT 1 FROM schema_migrations WHERE version=3").get()) {
+      database.prepare(
+        "EXPLAIN INSERT INTO checks(retry_hash) VALUES(NULL) ON CONFLICT(retry_hash) DO NOTHING",
+      ).all();
+      if (database.prepare(
+        "SELECT 1 FROM checks WHERE retry_hash IS NOT NULL AND "
+        + "(typeof(retry_hash) != 'blob' OR length(retry_hash) != 32) LIMIT 1",
+      ).get()) {
+        throw new DatabaseAdminError("Invalid check retry digest");
+      }
+    }
+
     let checkCount = 0;
     for (const row of database.prepare("SELECT payload FROM checks").iterate()) {
       checkCount += 1;

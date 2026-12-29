@@ -4,7 +4,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import { DatabaseSync } from "node:sqlite";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 
 const DB_PATH = process.env.OFFERSIGNAL_DB_PATH || "offersignal.sqlite";
@@ -286,6 +286,13 @@ export function migrate(db: any) {
         "INSERT INTO schema_migrations(version, applied_at) VALUES(2, ?)",
       ).run(new Date().toISOString());
     }
+    if (!columns.some((column: { name: string }) => column.name === "retry_hash")) {
+      db.exec("ALTER TABLE checks ADD COLUMN retry_hash BLOB");
+    }
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS checks_retry_idx ON checks(retry_hash)");
+    db.prepare(
+      "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(3, ?)",
+    ).run(new Date().toISOString());
     purgeExpired(db);
     db.exec("COMMIT");
   } catch (error) {
@@ -384,17 +391,18 @@ export function checkDatabaseReadiness(db: any) {
   try {
     rateLimitSalt(db);
     const versions = db.prepare(
-      "SELECT COUNT(*) AS count FROM schema_migrations WHERE version IN (1, 2)",
+      "SELECT COUNT(*) AS count FROM schema_migrations WHERE version IN (1, 2, 3)",
     ).get().count;
-    if (versions !== 2) {
+    if (versions !== 3) {
       throw new Error("Schema migration ledger is unavailable");
     }
 
     // A valid SQLite file can still lack a table or reject application writes.
     const now = new Date().toISOString();
     const check = db.prepare(
-      "INSERT INTO checks(id,payload,created_at,expires_at) VALUES(?,?,?,?)",
-    ).run(randomUUID(), "{}", now, expiryFor(now));
+      "INSERT INTO checks(id,payload,created_at,expires_at,retry_hash) "
+      + "VALUES(?,?,?,?,?) ON CONFLICT(retry_hash) DO NOTHING",
+    ).run(randomUUID(), "{}", now, expiryFor(now), randomBytes(32));
     const bucket = db.prepare(
       "INSERT INTO rate_limit_buckets(client_hash,window_start,request_count) "
       + "VALUES(?,?,1)",
@@ -423,7 +431,7 @@ function sendJsonResponse(
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
     "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
     "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, Idempotency-Key",
     ...extraHeaders,
   });
   response.end(JSON.stringify(body));
@@ -537,8 +545,49 @@ function validateInput(input: any) {
       why: entry.why.trim(),
     })),
     actions: input.actions.map((value: any) => value.trim()),
-    createdAt: new Date().toISOString(),
   };
+}
+
+function saveCheck(db: DatabaseSync, summary: ReturnType<typeof validateInput>, key?: string) {
+  const digest = key ? createHash("sha256").update(key).digest() : null;
+  // Hold the writer lock across cleanup and replay, even with multiple workers.
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    purgeExpired(db);
+    const id = randomUUID();
+    const createdAt = new Date().toISOString();
+    const expiresAt = expiryFor(createdAt);
+    const check = { ...summary, createdAt };
+    const inserted = db.prepare(
+      "INSERT INTO checks(id,payload,created_at,expires_at,retry_hash) "
+      + "VALUES(?,?,?,?,?) ON CONFLICT(retry_hash) DO NOTHING",
+    ).run(id, JSON.stringify(check), createdAt, expiresAt, digest);
+
+    if (inserted.changes === 1) {
+      db.exec("COMMIT");
+      return { id, createdAt, expiresAt, check };
+    }
+
+    const previous = db.prepare(
+      "SELECT id,payload,created_at,expires_at FROM checks WHERE retry_hash=?",
+    ).get(digest);
+    // The server timestamp belongs to the first save, not the retry.
+    const originalCheck = { ...summary, createdAt: previous?.created_at };
+    if (!previous || previous.payload !== JSON.stringify(originalCheck)) {
+      db.exec("ROLLBACK");
+      return null;
+    }
+    db.exec("COMMIT");
+    return {
+      id: previous.id,
+      createdAt: previous.created_at,
+      expiresAt: previous.expires_at,
+      check: originalCheck,
+    };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export function createServerForDb(
@@ -611,7 +660,7 @@ async function handleRequest(
         ...SECURITY_HEADERS,
         "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
         "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Allow-Headers": "Content-Type, Idempotency-Key",
       });
       return res.end();
     }
@@ -652,25 +701,16 @@ async function handleRequest(
         return sendJsonResponse(res, 415, { error: "content_type_required" });
       }
       try {
-        const check = validateInput(await readRequestBody(req));
-        const checkId = randomUUID();
-        const createdAt = new Date().toISOString();
-        const expiresAt = expiryFor(createdAt);
-        purgeExpired(db);
-        db.prepare(
-          "INSERT INTO checks(id,payload,created_at,expires_at) VALUES(?,?,?,?)",
-        ).run(
-          checkId,
-          JSON.stringify(check),
-          createdAt,
-          expiresAt,
-        );
-        return sendJsonResponse(res, 201, {
-          id: checkId,
-          createdAt,
-          expiresAt,
-          check,
-        });
+        const key = req.headers["idempotency-key"];
+        if (key !== undefined && (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key))) {
+          return sendJsonResponse(res, 400, { error: "invalid_retry_key" });
+        }
+        const summary = validateInput(await readRequestBody(req));
+        const saved = saveCheck(db, summary, key);
+        if (!saved) {
+          return sendJsonResponse(res, 409, { error: "retry_key_conflict" });
+        }
+        return sendJsonResponse(res, 201, saved);
       } catch (error: any) {
         if (error.message === "body-too-large") {
           return sendJsonResponse(res, 413, { error: "body_too_large" });

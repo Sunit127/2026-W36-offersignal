@@ -38,10 +38,38 @@ take the SQLite writer lock, and the readiness integrity scan still reads
 the database. Send team requests straight to the final API origin because
 the client rejects redirects and omits cookies.
 
+### Recovering a lost save response
+
+Upgrade all API workers before publishing the v15 client. Set the final API
+origin in `config.js` before building, for example:
+
+```js
+globalThis.OFFERSIGNAL_API_BASE = 'https://api.offersignal.example';
+```
+
+The deployment check accepts that single assignment or the shipped
+`globalThis.OFFERSIGNAL_API_BASE || '…'` fallback with line comments.
+Add the exact API origin to the static site's `connect-src` for cross-origin
+hosting. Forward `Idempotency-Key` on POST and allow it in CORS preflights.
+Redact the header and request bodies from logs. Run `npm run deploy:check` from the project root
+with the deployment arguments below to check the new preflight policy.
+
+The optional key is 32 random bytes encoded as 64 lowercase hex characters.
+Treat it as sensitive. Resending it with the same validated fields returns
+201 with the original retrieval credentials and timestamps. A changed payload
+returns 409. A malformed key returns 400. A missing key creates a fresh
+record for legacy clients. Every attempt counts against the usual quota.
+
+Startup migration 3 adds a nullable digest and unique index to the existing
+table. Only the SHA-256 digest is stored alongside the copy. Deletion or
+expiry removes the association, so a later POST can create another copy.
+The browser keeps the pending key in page memory while the save is unconfirmed.
+Backups can restore an earlier copy and its retry association.
+
 ### Readiness during recovery
 
 After a migration or restore, check `GET /readyz` before routing traffic.
-The probe checks both migration records and the rate-limit salt, then tries
+The probe checks all three migration records and the rate-limit salt, then tries
 synthetic inserts into `checks` and `rate_limit_buckets` in one transaction.
 It rolls back the transaction so probes consume no quota or saved storage.
 A missing table, incompatible column, rejected insert or busy writer can

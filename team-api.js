@@ -34,6 +34,20 @@ export function teamCheckUrl(apiBase, id) {
   return `${checksEndpoint(apiBase)}/${encodeURIComponent(id)}`;
 }
 
+// Keep only an unconfirmed attempt in page memory. A new result, endpoint
+// or projected body starts a separate opt-in save.
+const pendingSaves = new WeakMap();
+
+function retryKey(source, endpoint, body) {
+  const pending = pendingSaves.get(source);
+  if (pending?.endpoint === endpoint && pending.body === body) return pending.key;
+
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const key = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  pendingSaves.set(source, { endpoint, body, key });
+  return key;
+}
+
 export async function createTeamCheck(apiBase, result, fetchImpl = globalThis.fetch) {
   const {
     label,
@@ -52,12 +66,15 @@ export async function createTeamCheck(apiBase, result, fetchImpl = globalThis.fe
     matches: matches?.map(({ id, title, why }) => ({ id, title, why })),
     actions,
   };
+  const endpoint = checksEndpoint(apiBase);
+  const body = JSON.stringify(privacySafe);
+  const key = retryKey(result, endpoint, body);
   const response = await fetchWithTimeout(
-    checksEndpoint(apiBase),
+    endpoint,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(privacySafe),
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+      body,
     },
     fetchImpl,
   );
@@ -78,6 +95,7 @@ export async function createTeamCheck(apiBase, result, fetchImpl = globalThis.fe
     throw new Error('Server returned an invalid result capability');
   }
 
+  if (pendingSaves.get(result)?.key === key) pendingSaves.delete(result);
   return { id: data.id, expiresAt: data.expiresAt };
 }
 

@@ -42,13 +42,13 @@ function productionResponses() {
     ...apiHeaders,
     "access-control-allow-origin": STATIC,
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-    "access-control-allow-headers": "Content-Type",
+    "access-control-allow-headers": "Content-Type, Idempotency-Key",
   };
   return new Map([
     [`GET ${STATIC}/`, new Response("app", { headers: staticHeaders })],
     [
       `GET ${STATIC}/config.js`,
-      new Response(`window.OFFERSIGNAL_CONFIG = { apiBase: "${API}" };`),
+      new Response(`globalThis.OFFERSIGNAL_API_BASE = globalThis.OFFERSIGNAL_API_BASE || "${API}";`),
     ],
     [
       `GET ${STATIC}/sw.js`,
@@ -113,11 +113,21 @@ test("deployment audit rejects policy drift and wrong client configuration", asy
   const configResponses = productionResponses();
   configResponses.set(
     `GET ${STATIC}/config.js`,
-    new Response('window.OFFERSIGNAL_CONFIG = { apiBase: "" };'),
+    new Response('globalThis.OFFERSIGNAL_API_BASE = "";'),
   );
   await assert.rejects(
     () => auditDeployment(STATIC, API, { fetchImpl: fetchFor(configResponses) }),
     /Client apiBase/,
+  );
+});
+
+test("deployment audit rejects missing retry support", async () => {
+  const responses = productionResponses();
+  const preflight = responses.get(`OPTIONS ${API}/api/v1/checks`)!;
+  preflight.headers.set("access-control-allow-headers", "Content-Type");
+  await assert.rejects(
+    () => auditDeployment(STATIC, API, { fetchImpl: fetchFor(responses) }),
+    /idempotency-key/,
   );
 });
 

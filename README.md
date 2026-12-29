@@ -148,9 +148,12 @@ Have fraud-prevention specialists review rules and wording; publish a versioned 
 
 Configure the final API origin directly. Team requests omit cookies, bypass the
 HTTP cache and stop at redirects. A ten-second deadline covers the request
-and JSON download. A lost response can leave a saved copy without a usable
-deletion link. Retrying can create a second copy. The first copy will remain
-subject to the server's retention policy.
+and JSON download. If the save is unconfirmed, press the same team button
+again on the displayed result before reloading. The upgraded API returns the original
+link and expiry if the copy still exists. The app never retries automatically.
+Reloading, generating another result, deleting the copy or letting it expire
+starts a new save on the next submission. An inaccessible copy can persist
+until retention cleanup.
 
 The default client never uploads the pasted message. When a user explicitly opts in, the TypeScript/Node service in `backend/` stores only the label, channel, score, matched-pattern summaries, and next-step checklist in SQLite; raw message fields are rejected server-side.
 

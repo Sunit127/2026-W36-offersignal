@@ -101,6 +101,21 @@ test("backup and restore preserve verified data", async (t) => {
   assert.equal(statSync(restored.safetyCopy).mode & 0o777, 0o600);
 });
 
+test("verification requires retry storage after upgrade", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "offersignal-verify-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "checks.sqlite");
+  createDatabase(path, "Sample");
+  const db = new DatabaseSync(path);
+  t.after(() => db.close());
+  db.exec("UPDATE checks SET retry_hash=randomblob(32)");
+  assert.deepEqual(verifyDatabase(path), { checks: 1 });
+  db.exec("UPDATE checks SET retry_hash=42");
+  assert.throws(() => verifyDatabase(path), /retry digest/);
+  db.exec("UPDATE checks SET retry_hash=NULL; DROP INDEX checks_retry_idx");
+  assert.throws(() => verifyDatabase(path), /ON CONFLICT/);
+});
+
 test("backup refuses overwrite and invalid schema", async (t) => {
   const directory = mkdtempSync(join(tmpdir(), "offersignal-db-admin-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
