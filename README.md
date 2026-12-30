@@ -146,6 +146,17 @@ Have fraud-prevention specialists review rules and wording; publish a versioned 
 
 ## Optional privacy-preserving backend
 
+Use an exact HTTPS API origin. HTTP is accepted only for localhost, 127.0.0.1
+or [::1] during development. Invalid configuration disables team actions.
+This tab remembers one link per API origin. If the API changes, switch back
+to the original configuration in the same tab and reload to manage its copy.
+Expired links disappear locally. The server enforces its own expiry.
+
+Before upgrading to the v16 shell, delete any active team copies you want
+removed early or keep their retrieval URLs privately. Older tab entries lack
+the issuing origin and are discarded on upgrade. Clearing a tab entry leaves
+the server copy subject to its original retention period.
+
 Configure the final API origin directly. Team requests omit cookies, bypass the
 HTTP cache and stop at redirects. A ten-second deadline covers the request
 and JSON download. If the save is unconfirmed, press the same team button

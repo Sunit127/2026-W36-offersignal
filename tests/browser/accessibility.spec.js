@@ -130,6 +130,7 @@ test('only an unconfirmed save reuses the retry key', async ({ page }) => {
   await page.route(`**/api/v1/checks/${token}`, route => route.fulfill({ status: 204 }));
   await page.goto('/');
   await page.getByRole('button', { name: 'Try a safe sample' }).click();
+  await expect(page.locator('#result-name')).toBeFocused();
   const save = page.locator('#share-check');
   const remove = page.locator('#delete-team-copy');
   await save.press('Enter');

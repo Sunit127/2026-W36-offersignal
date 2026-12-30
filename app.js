@@ -13,12 +13,41 @@ import {
 const $ = (selector) => document.querySelector(selector);
 const form = $('#offer-form');
 const STORAGE_KEY = 'offersignal-checks-v1';
-const TEAM_SAVE_KEY = 'offersignal-active-team-save-v1';
-const API_BASE = globalThis.OFFERSIGNAL_API_BASE || '';
+
+function teamOrigin(value) {
+  if (typeof value !== 'string' || !/^https?:\/\/[^/?#@\\\s]+\/?$/i.test(value)) return '';
+  try {
+    const url = new URL(value);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    return url.protocol === 'https:' || local ? url.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+const API_BASE = teamOrigin(globalThis.OFFERSIGNAL_API_BASE);
+const TEAM_SAVE_KEY = `offersignal-active-team-save-v2:${API_BASE}`;
 const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let currentResult = null;
 let teamSavePending = false;
 let teamSave = null;
+let expiryTimer;
+
+function hasActiveTeamLink() {
+  if (teamSave && Date.parse(teamSave.expiresAt) <= Date.now()) {
+    clearTeamSave();
+  }
+  return Boolean(teamSave);
+}
+
+function scheduleTeamExpiry() {
+  clearTimeout(expiryTimer);
+  if (!hasActiveTeamLink()) return;
+
+  // Retention can exceed the browser's signed 32-bit timer limit.
+  const remaining = Date.parse(teamSave.expiresAt) - Date.now();
+  expiryTimer = setTimeout(scheduleTeamExpiry, Math.min(remaining, 2_147_483_647));
+}
 
 function rememberTeamSave(id, expiresAt) {
   teamSave = {
@@ -35,15 +64,14 @@ function rememberTeamSave(id, expiresAt) {
   } catch {
     // The in-memory capability remains usable when tab storage is unavailable.
   }
+  scheduleTeamExpiry();
 }
 
 function restoreTeamSave() {
-  if (!API_BASE) {
-    clearTeamSave();
-    return;
-  }
-
   try {
+    // Pre-upgrade links have no issuer. Never attach one to today's API.
+    sessionStorage.removeItem('offersignal-active-team-save-v1');
+    if (!API_BASE) return;
     const saved = JSON.parse(sessionStorage.getItem(TEAM_SAVE_KEY) || 'null');
     if (
       saved
@@ -145,6 +173,7 @@ function initTiltScenes(root = document) {
 }
 
 function clearTeamSave() {
+  clearTimeout(expiryTimer);
   teamSave = null;
   $('#team-save-id').textContent = '';
   $('#team-save-expiry').textContent = '';
@@ -365,11 +394,7 @@ async function shareCheck() {
     return;
   }
 
-  if (teamSave && Date.parse(teamSave.expiresAt) <= Date.now()) {
-    clearTeamSave();
-  }
-
-  if (teamSave) {
+  if (hasActiveTeamLink()) {
     showToast('Delete the existing team copy before saving again');
     return;
   }
@@ -511,7 +536,7 @@ function wireUpActions() {
   $('#share-check').onclick = shareCheck;
 
   $('#copy-team-link').onclick = async () => {
-    if (!teamSave) {
+    if (!hasActiveTeamLink()) {
       return;
     }
 
@@ -524,19 +549,23 @@ function wireUpActions() {
   };
 
   $('#delete-team-copy').onclick = async () => {
-    if (!teamSave) {
+    if (!hasActiveTeamLink()) {
       return;
     }
 
+    const deleting = teamSave;
     const button = $('#delete-team-copy');
     button.disabled = true;
     try {
       const status = await deleteTeamCheck(API_BASE, teamSave.id);
+      // Expiry may have freed the controls for another save during the request.
+      if (teamSave !== deleting) return;
       clearTeamSave();
       showToast(status === 204
         ? 'Team copy deleted'
         : 'Team copy was already absent; local link cleared');
     } catch {
+      if (teamSave !== deleting) return;
       showToast('Could not delete the team copy');
     } finally {
       button.disabled = false;
@@ -568,6 +597,8 @@ function bootstrap() {
   wireUpActions();
   renderSavedChecks();
   restoreTeamSave();
+  window.addEventListener('pageshow', scheduleTeamExpiry);
+  document.addEventListener('visibilitychange', scheduleTeamExpiry);
   registerServiceWorker();
 }
 
