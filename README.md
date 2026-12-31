@@ -56,6 +56,13 @@ tests install the real worker, seed an unrelated cache, disconnect Chromium,
 reload and run the sample. They also check that a query variant cannot replace
 the offline configuration. Serve the shell at stable public URLs. Redirects,
 private or no-store responses, and failed downloads prevent a new installation.
+Serve each asset with its correct Content-Type. The v17 worker rejects HTML
+fallbacks for missing scripts, styles, icons or manifests on install and refresh.
+Test upgrades by installing the previous release, deploying all new files together
+and reloading online before disconnecting. Check that the sample still runs.
+For a 502, 503 or 504 on a listed static URL without a query, the worker uses
+its cached copy when available. Local work can continue with older guidance
+during an outage. Team requests still require a functioning API.
 Use a dedicated origin for each app because scripts on one origin share storage.
 
 ## Static deployment security

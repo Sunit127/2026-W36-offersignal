@@ -29,14 +29,38 @@ test('API calls, other origins, unlisted paths and writes bypass the worker', ()
 
 test('only complete public responses can refresh the shell', () => {
   const response = {
-    type: 'basic', status: 200, redirected: false, headers: new Headers(),
+    type: 'basic', status: 200, redirected: false,
+    headers: new Headers({ 'Content-Type': 'text/javascript; charset=utf-8' }),
   };
   const { canCache } = worker();
-  assert.ok(canCache(response));
-  assert.ok(!canCache({ ...response, redirected: true }));
-  assert.ok(!canCache({ ...response, status: 206 }));
-  assert.ok(!canCache({ ...response, type: 'opaque' }));
+  const path = '/client/app.js';
+  assert.ok(canCache(response, path));
+  assert.ok(!canCache({ ...response, redirected: true }, path));
+  assert.ok(!canCache({ ...response, status: 206 }, path));
+  assert.ok(!canCache({ ...response, type: 'opaque' }, path));
   for (const policy of ['public, no-store', 'Private, max-age=60']) {
-    assert.ok(!canCache({ ...response, headers: new Headers({ 'Cache-Control': policy }) }));
+    const headers = new Headers(response.headers);
+    headers.set('Cache-Control', policy);
+    assert.ok(!canCache({ ...response, headers }, path));
+  }
+});
+
+test('a static fallback must match the requested asset type', () => {
+  const { canCache } = worker();
+  for (const [asset, type] of [
+    ['styles.css', 'text/css'],
+    ['app.js', 'application/javascript'],
+    ['manifest.webmanifest', 'application/manifest+json'],
+    ['assets/icon-192.png', 'image/png'],
+    ['assets/background.svg', 'image/svg+xml'],
+  ]) {
+    const path = `/client/${asset}`;
+    const headers = new Headers();
+    const response = { type: 'basic', status: 200, redirected: false, headers };
+    assert.ok(!canCache(response, path));
+    headers.set('Content-Type', 'text/html; charset=utf-8');
+    assert.ok(!canCache(response, path));
+    headers.set('Content-Type', type);
+    assert.ok(canCache(response, path));
   }
 });

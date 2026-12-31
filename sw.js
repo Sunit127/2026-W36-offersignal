@@ -1,5 +1,13 @@
-const CACHE_PREFIX = 'offersignal-';
-const CACHE = `${CACHE_PREFIX}v16`;
+const VERSION = 17;
+const CACHE_PREFIX = 'offersignal-v';
+const CACHE = `${CACHE_PREFIX}${VERSION}`;
+
+function isOlderShell(name) {
+  if (!name.startsWith(CACHE_PREFIX)) return false;
+  const suffix = name.slice(CACHE_PREFIX.length);
+  return /^[1-9][0-9]*$/.test(suffix) && Number(suffix) < VERSION;
+}
+
 const ASSETS = [
   './',
   './index.html',
@@ -23,7 +31,20 @@ const SHELL_PATHS = new Set([
   new URL('./index.html', self.location.href).pathname,
 ]);
 
-function canCache(response) {
+// A static host can return its HTML fallback with status 200 for a missing module.
+const CONTENT_TYPES = {
+  js: ['text/javascript', 'application/javascript'],
+  css: ['text/css'],
+  webmanifest: ['application/manifest+json', 'application/json'],
+  svg: ['image/svg+xml'],
+  png: ['image/png'],
+};
+
+function canCache(response, path) {
+  const expected = SHELL_PATHS.has(path) ? ['text/html'] : CONTENT_TYPES[path.split('.').pop()];
+  const type = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+  if (!expected?.includes(type)) return false;
+
   const policy = response.headers.get('Cache-Control') || '';
   return response.status === 200 && response.type === 'basic'
     && !response.redirected && !/\b(no-store|private)\b/i.test(policy);
@@ -31,9 +52,9 @@ function canCache(response) {
 
 async function installShell() {
   const entries = await Promise.all(ASSETS.map(async (asset) => {
-    const request = new Request(new URL(asset, self.location.href), { redirect: 'error' });
+    const request = new Request(new URL(asset, self.location.href), { redirect: 'error', cache: 'reload' });
     const response = await fetch(request);
-    if (!canCache(response)) throw new Error('Static asset is not cacheable');
+    if (!canCache(response, new URL(request.url).pathname)) throw new Error('Static asset is not cacheable');
     return [request, response];
   }));
   const cache = await caches.open(CACHE);
@@ -50,7 +71,7 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then((keys) => Promise.all(
         keys
-          .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE)
+          .filter(isOlderShell)
           .map((key) => caches.delete(key)),
       ))
       .then(() => self.clients.claim()),
@@ -82,8 +103,17 @@ self.addEventListener('fetch', (event) => {
       return (await offlineAsset(key, navigation)) || Response.error();
     }
 
+    // A gateway can be unreachable even while the device reports being online.
+    if (!url.search && !response.redirected && [502, 503, 504].includes(response.status)) {
+      try {
+        return (await offlineAsset(key, navigation)) || response;
+      } catch {
+        return response;
+      }
+    }
+
     // Keep redirects, query variants and private responses out of the canonical shell.
-    if (!url.search && canCache(response)) {
+    if (!url.search && canCache(response, url.pathname)) {
       try {
         const cache = await caches.open(CACHE);
         await cache.put(key, response.clone());

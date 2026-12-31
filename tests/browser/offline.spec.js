@@ -54,3 +54,66 @@ test('a private response is available online but never replaces public configura
   const offline = await page.evaluate(async () => (await fetch('/config.js')).text());
   expect(offline).toContain('API_BASE');
 });
+
+test('an HTML fallback for JavaScript cannot break the next offline launch', async ({ page, context }) => {
+  await page.goto('/');
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await context.route('**/logic.js', route => route.fulfill({
+    contentType: 'text/html', body: '<html>Maintenance</html>',
+  }));
+  const body = await page.evaluate(async () => (await fetch('/logic.js')).text());
+  expect(body).toContain('Maintenance');
+  await context.unroute('**/logic.js');
+  await context.setOffline(true);
+  await page.reload();
+  await page.getByRole('button', { name: 'Try a safe sample' }).click();
+  await expect(page.locator('#output')).toBeVisible();
+});
+
+test('a temporary gateway outage still allows local work', async ({ page, context }) => {
+  await page.goto('/');
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await context.route('**/*', route => route.fulfill({ status: 503, body: 'Maintenance' }));
+  const response = await page.reload();
+  expect(response.status()).toBe(200);
+  await page.getByRole('button', { name: 'Try a safe sample' }).click();
+  await expect(page.locator('#output')).toBeVisible();
+  for (const url of ['/api/v1/status', '/config.js?variant=1']) {
+    expect(await page.evaluate(async path => (await fetch(path)).status, url)).toBe(503);
+  }
+});
+
+test('activation retires old shells and preserves unrelated app data', async ({ page }) => {
+  await page.goto('/config.js');
+  await page.evaluate(async () => {
+    await caches.open('offersignal-v16');
+    await caches.open('offersignal-history');
+  });
+  await page.goto('/');
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  const keys = await page.evaluate(() => caches.keys());
+  expect(keys).not.toContain('offersignal-v16');
+  expect(keys).toContain('offersignal-history');
+});
+
+test('a bad deployment leaves the installed worker in control', async ({ page, context }) => {
+  await page.goto('/');
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+  await context.route('**/config.js', route => route.fulfill({
+    contentType: 'text/html', body: '<html>Missing configuration</html>',
+  }));
+  const state = await page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.register('/sw.js?candidate');
+    const candidate = registration.installing;
+    if (!candidate) return registration.active?.scriptURL;
+    return new Promise(resolve => {
+      candidate.onstatechange = () => {
+        if (['redundant', 'activated'].includes(candidate.state)) resolve(candidate.state);
+      };
+    });
+  });
+  expect(state).toBe('redundant');
+  await context.unroute('**/config.js');
+  await context.setOffline(true);
+  expect(await page.evaluate(async () => (await fetch('/config.js')).text())).toContain('API_BASE');
+});
