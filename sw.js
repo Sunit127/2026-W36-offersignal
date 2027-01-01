@@ -1,14 +1,17 @@
-const VERSION = 17;
+const VERSION = 18;
+// The build embeds release metadata. Direct source previews use a separate cache.
+const release = self.SHELL_RELEASE;
 const CACHE_PREFIX = 'offersignal-v';
-const CACHE = `${CACHE_PREFIX}${VERSION}`;
+const CACHE = `${CACHE_PREFIX}${VERSION}-${release?.id || 'dev'}`;
 
 function isOlderShell(name) {
   if (!name.startsWith(CACHE_PREFIX)) return false;
   const suffix = name.slice(CACHE_PREFIX.length);
-  return /^[1-9][0-9]*$/.test(suffix) && Number(suffix) < VERSION;
+  const match = /^([1-9][0-9]*)(?:-(?:dev|[a-f0-9]{64}))?$/.exec(suffix);
+  return match && Number(match[1]) <= VERSION && name !== CACHE;
 }
 
-const ASSETS = [
+const ASSETS = release ? Object.keys(release.integrity) : [
   './',
   './index.html',
   './config.js',
@@ -52,7 +55,11 @@ function canCache(response, path) {
 
 async function installShell() {
   const entries = await Promise.all(ASSETS.map(async (asset) => {
-    const request = new Request(new URL(asset, self.location.href), { redirect: 'error', cache: 'reload' });
+    const request = new Request(new URL(asset, self.location.href), {
+      redirect: 'error',
+      cache: 'reload',
+      integrity: release?.integrity[asset] || '',
+    });
     const response = await fetch(request);
     if (!canCache(response, new URL(request.url).pathname)) throw new Error('Static asset is not cacheable');
     return [request, response];
@@ -112,15 +119,7 @@ self.addEventListener('fetch', (event) => {
       }
     }
 
-    // Keep redirects, query variants and private responses out of the canonical shell.
-    if (!url.search && canCache(response, url.pathname)) {
-      try {
-        const cache = await caches.open(CACHE);
-        await cache.put(key, response.clone());
-      } catch {
-        // A cache quota failure must not hide a valid network response.
-      }
-    }
+    // Only a complete installation may change the offline release.
     return response;
   })());
 });

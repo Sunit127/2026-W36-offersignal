@@ -86,34 +86,58 @@ test('a temporary gateway outage still allows local work', async ({ page, contex
 test('activation retires old shells and preserves unrelated app data', async ({ page }) => {
   await page.goto('/config.js');
   await page.evaluate(async () => {
-    await caches.open('offersignal-v16');
+    await caches.open('offersignal-v17');
+    await caches.open('offersignal-v18-' + 'a'.repeat(64));
     await caches.open('offersignal-history');
   });
   await page.goto('/');
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
   const keys = await page.evaluate(() => caches.keys());
-  expect(keys).not.toContain('offersignal-v16');
+  expect(keys).not.toContain('offersignal-v17');
+  expect(keys).not.toContain('offersignal-v18-' + 'a'.repeat(64));
+  expect(keys.filter(key => key.startsWith('offersignal-v18-'))).toHaveLength(1);
   expect(keys).toContain('offersignal-history');
 });
 
-test('a bad deployment leaves the installed worker in control', async ({ page, context }) => {
+test('a mixed release cannot replace the installed offline module', async ({ page, context }) => {
   await page.goto('/');
   await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
-  await context.route('**/config.js', route => route.fulfill({
-    contentType: 'text/html', body: '<html>Missing configuration</html>',
+  const original = await page.evaluate(async () => (await fetch('/logic.js')).text());
+  await context.route('**/logic.js', route => route.fulfill({
+    contentType: 'text/javascript', body: 'export const nextRelease = true;',
   }));
-  const state = await page.evaluate(async () => {
-    const registration = await navigator.serviceWorker.register('/sw.js?candidate');
-    const candidate = registration.installing;
-    if (!candidate) return registration.active?.scriptURL;
-    return new Promise(resolve => {
-      candidate.onstatechange = () => {
-        if (['redundant', 'activated'].includes(candidate.state)) resolve(candidate.state);
-      };
-    });
-  });
-  expect(state).toBe('redundant');
-  await context.unroute('**/config.js');
+  expect(await page.evaluate(async () => (await fetch('/logic.js')).text())).toContain('nextRelease');
+  await context.unroute('**/logic.js');
   await context.setOffline(true);
-  expect(await page.evaluate(async () => (await fetch('/config.js')).text())).toContain('API_BASE');
+  expect(await page.evaluate(async () => (await fetch('/logic.js')).text())).toBe(original);
+  await page.reload();
+  await page.getByRole('button', { name: 'Try a safe sample' }).click();
+  await expect(page.locator('#output')).toBeVisible();
 });
+
+for (const [contentType, body] of [
+  ['text/html', '<html>Missing configuration</html>'],
+  ['text/javascript', '// configuration from a different deployment'],
+]) {
+  test(`a mismatched ${contentType} config leaves the installed worker in control`, async ({ page, context }) => {
+    await page.goto('/');
+    await page.waitForFunction(() => navigator.serviceWorker.controller !== null);
+    await context.route('**/config.js', route => route.fulfill({
+      contentType, body,
+    }));
+    const state = await page.evaluate(async () => {
+      const registration = await navigator.serviceWorker.register('/sw.js?candidate');
+      const candidate = registration.installing;
+      if (!candidate) return registration.active?.scriptURL;
+      return new Promise(resolve => {
+        candidate.onstatechange = () => {
+          if (['redundant', 'activated'].includes(candidate.state)) resolve(candidate.state);
+        };
+      });
+    });
+    expect(state).toBe('redundant');
+    await context.unroute('**/config.js');
+    await context.setOffline(true);
+    expect(await page.evaluate(async () => (await fetch('/config.js')).text())).toContain('API_BASE');
+  });
+}

@@ -56,10 +56,20 @@ tests install the real worker, seed an unrelated cache, disconnect Chromium,
 reload and run the sample. They also check that a query variant cannot replace
 the offline configuration. Serve the shell at stable public URLs. Redirects,
 private or no-store responses, and failed downloads prevent a new installation.
-Serve each asset with its correct Content-Type. The v17 worker rejects HTML
-fallbacks for missing scripts, styles, icons or manifests on install and refresh.
-Test upgrades by installing the previous release, deploying all new files together
-and reloading online before disconnecting. Check that the sample still runs.
+Set the public API origin in `config.js` before running `npm run build`.
+Publish the entire `dist/` directory together. The v18 build embeds a SHA-256
+digest for each offline file in `sw.js`. Both the directory URL and
+`index.html` must serve the same HTML bytes. Disable CDN transformations
+such as script injection and automatic minification. Rebuild after any change,
+including a configuration edit. Serving the source tree directly skips these
+build checks.
+
+The browser checks each download against the worker's release during
+installation. A missing file, an HTML fallback for a module or a file from
+another build prevents activation. A working installation keeps its offline
+files until a complete release takes over. Online requests still use the
+network, so a partial deployment can disrupt online use. After deployment,
+reload online, wait for the new worker to activate, disconnect and run the sample.
 For a 502, 503 or 504 on a listed static URL without a query, the worker uses
 its cached copy when available. Local work can continue with older guidance
 during an outage. Team requests still require a functioning API.
