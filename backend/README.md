@@ -92,6 +92,19 @@ npm run deploy:check -- \
   --api-url https://api.offersignal.example
 ```
 
+The audit reads the generated `dist/sw.js` release header as data and checks
+the worker source and every offline file against that release. Both the app
+root and `index.html` must serve the same HTML and enforce the static security
+headers. Serve each asset with its expected MIME type and a cacheable policy.
+The worker itself requires the separate revalidation policy in `_headers`. Keep each
+file within 1 MiB. When changing the build list, update the audit paths and
+fixtures together.
+
+If a path fails integrity, check for a partial rollout or CDN rewriting. Publish
+the entire configured build atomically, purge stale responses and rerun the
+audit. A consistent release can still be stale or malicious. Compare the worker
+with the trusted build artifact and test offline installation in a browser.
+
 It fails unless the live client has the expected CSP, framing, MIME, referrer,
 cross-origin, HSTS, and cache controls; `config.js` points at the tested API;
 the service worker is not served from a long-lived cache; `/healthz` and

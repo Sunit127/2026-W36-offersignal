@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -12,6 +13,7 @@ const API = "https://api.offersignal.example";
 
 function productionResponses() {
   const staticHeaders = {
+    "content-type": "text/html",
     "cache-control": "public, max-age=0, must-revalidate",
     "content-security-policy": [
       "default-src 'none'",
@@ -44,16 +46,37 @@ function productionResponses() {
     "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
     "access-control-allow-headers": "Content-Type, Idempotency-Key",
   };
-  return new Map([
+  const assets = [
+    ["index.html", "app", "text/html"],
+    ["config.js", `globalThis.OFFERSIGNAL_API_BASE = globalThis.OFFERSIGNAL_API_BASE || "${API}";`, "text/javascript"],
+    ["styles.css", "css", "text/css"],
+    ["app.js", "app", "text/javascript"],
+    ["logic.js", "logic", "application/javascript"],
+    ["team-api.js", "api", "text/javascript"],
+    ["manifest.webmanifest", "{}", "application/manifest+json"],
+    ["assets/offersignal-bg.svg", "svg", "image/svg+xml"],
+    ["assets/icon-192.png", "192", "image/png"],
+    ["assets/icon-512.png", "512", "image/png"],
+  ];
+  const integrity = Object.fromEntries(assets.map(([path, body]) => [
+    "./" + path, "sha256-" + createHash("sha256").update(body).digest("base64"),
+  ]));
+  integrity["./"] = integrity["./index.html"];
+  const worker = "self.skipWaiting();";
+  const id = createHash("sha256").update(worker).update(JSON.stringify(integrity)).digest("hex");
+  const release = JSON.stringify({ id, integrity });
+  return new Map<string, Response>([
+    ...assets.map(([path, body, mime]): [string, Response] => [
+      `GET ${STATIC}/${path}`, new Response(body, { headers: path === "index.html" ? staticHeaders : { "content-type": mime } }),
+    ]),
     [`GET ${STATIC}/`, new Response("app", { headers: staticHeaders })],
     [
-      `GET ${STATIC}/config.js`,
-      new Response(`globalThis.OFFERSIGNAL_API_BASE = globalThis.OFFERSIGNAL_API_BASE || "${API}";`),
-    ],
-    [
       `GET ${STATIC}/sw.js`,
-      new Response("worker", {
-        headers: { "cache-control": "no-cache, no-store, must-revalidate" },
+      new Response(`self.SHELL_RELEASE = ${release};\n${worker}`, {
+        headers: {
+          "cache-control": "no-cache, no-store, must-revalidate",
+          "content-type": "text/javascript; charset=utf-8",
+        },
       }),
     ],
     [
@@ -180,5 +203,56 @@ test("HTTP override is loopback only", () => {
   assert.throws(
     () => normalizedBaseUrl("http://offersignal.example", true),
     DeploymentCheckError,
+  );
+});
+
+
+for (const path of ["logic.js", "", "assets/icon-512.png", "sw.js"]) {
+  test(`deployment audit rejects mixed releases at /${path}`, async () => {
+    const responses = productionResponses();
+    const key = `GET ${STATIC}/${path}`;
+    const original = responses.get(key)!;
+    responses.set(key, new Response(await original.text() + "stale", { headers: original.headers }));
+    await assert.rejects(
+      auditDeployment(STATIC, API, { fetchImpl: fetchFor(responses) }),
+      /integrity|release ID/,
+    );
+  });
+}
+
+for (const [header, value] of [
+  ["content-type", "text/html"],
+  ["cache-control", "public, private"],
+  ["cache-control", "no-store"],
+  ["vary", "*"],
+]) {
+  test(`deployment audit rejects styles.css with ${header} ${value}`, async () => {
+    const responses = productionResponses();
+    responses.get(`GET ${STATIC}/styles.css`)!.headers.set(header, value);
+    await assert.rejects(
+      auditDeployment(STATIC, API, { fetchImpl: fetchFor(responses) }),
+      /styles\.css/,
+    );
+  });
+}
+
+
+test("the index alias must also enforce CSP", async () => {
+  const responses = productionResponses();
+  responses.get(`GET ${STATIC}/index.html`)!.headers.delete("content-security-policy");
+  await assert.rejects(
+    auditDeployment(STATIC, API, { fetchImpl: fetchFor(responses) }),
+    /Static CSP/,
+  );
+});
+
+test("large static assets fail closed", async () => {
+  const responses = productionResponses();
+  responses.set(`GET ${STATIC}/app.js`, new Response("x".repeat(1_048_577), {
+    headers: { "content-type": "text/javascript" },
+  }));
+  await assert.rejects(
+    auditDeployment(STATIC, API, { fetchImpl: fetchFor(responses) }),
+    /app\.js exceeds/,
   );
 });

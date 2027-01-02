@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 
@@ -211,6 +212,102 @@ async function fetchChecked(fetchImpl: FetchLike, url: string, init?: RequestIni
   }
 }
 
+// Mirror scripts/build.mjs in release order. Never follow paths from remote JavaScript.
+const javascript = ["text/javascript", "application/javascript"];
+const shellTypes = new Map([
+  ["index.html", ["text/html"]],
+  ["config.js", javascript],
+  ["styles.css", ["text/css"]],
+  ["app.js", javascript],
+  ["logic.js", javascript],
+  ["team-api.js", javascript],
+  ["manifest.webmanifest", ["application/manifest+json", "application/json"]],
+  ["assets/offersignal-bg.svg", ["image/svg+xml"]],
+  ["assets/icon-192.png", ["image/png"]],
+  ["assets/icon-512.png", ["image/png"]],
+  ["", ["text/html"]],
+]);
+
+function mimeType(response: Response) {
+  return (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+}
+
+async function readAsset(response: Response, label: string) {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = response.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks);
+      size += value.length;
+      if (size > 1_048_576) {
+        // A cloned response can wait for its other reader indefinitely on cancel.
+        void reader.cancel().catch(() => {});
+        throw new DeploymentCheckError(`${label} exceeds 1 MiB`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function checkShellRelease(
+  staticUrl: string,
+  apiUrl: string,
+  fetchImpl: FetchLike,
+  root: Response,
+  config: Response,
+  configBytes: Buffer,
+  worker: Response,
+) {
+  if (!javascript.includes(mimeType(worker))) {
+    throw new DeploymentCheckError("sw.js must have a JavaScript MIME type");
+  }
+  const bytes = await readAsset(worker, "sw.js");
+  const newline = bytes.indexOf(10);
+  const header = bytes.subarray(0, newline).toString("utf8");
+  const match = header.match(/^self\.SHELL_RELEASE = \{"id":"([a-f0-9]{64})","integrity":(\{.*\})\};$/);
+  if (!match || newline < 0 || newline === bytes.length - 1) {
+    throw new DeploymentCheckError("Missing or invalid sw.js release metadata");
+  }
+  const [, id, manifest] = match;
+  const digest = createHash("sha256").update(bytes.subarray(newline + 1)).update(manifest);
+  if (digest.digest("hex") !== id) throw new DeploymentCheckError("sw.js release ID mismatch");
+  let integrity: Record<string, string>;
+  try {
+    integrity = JSON.parse(manifest);
+  } catch {
+    throw new DeploymentCheckError("Invalid sw.js integrity data");
+  }
+  const expected = [...shellTypes.keys()].map(path => "./" + path);
+  if (JSON.stringify(Object.keys(integrity)) !== JSON.stringify(expected)) {
+    throw new DeploymentCheckError("Unexpected sw.js integrity paths");
+  }
+
+  const known = new Map([["", root], ["config.js", config]]);
+  for (const [path, types] of shellTypes) {
+    const label = path || "/";
+    const asset = known.get(path) ?? await fetchChecked(fetchImpl, staticUrl + "/" + path);
+    requireStatus(asset, [200], label);
+    if (path === "index.html") checkStaticHeaders(asset, staticUrl, apiUrl);
+    if (!types.includes(mimeType(asset))) {
+      throw new DeploymentCheckError(`${label} has an incompatible MIME type`);
+    }
+    const policy = asset.headers.get("cache-control") || "";
+    if (/\b(private|no-store)\b/i.test(policy) || asset.headers.get("vary")?.includes("*")) {
+      throw new DeploymentCheckError(`${label} cannot enter the offline cache`);
+    }
+    const body = asset === config ? configBytes : await readAsset(asset, label);
+    const hash = createHash("sha256").update(body).digest("base64");
+    if (integrity["./" + path] !== "sha256-" + hash) {
+      throw new DeploymentCheckError(`${label} integrity mismatch with sw.js`);
+    }
+  }
+}
+
 export async function auditDeployment(
   staticValue: string,
   apiValue: string,
@@ -227,7 +324,8 @@ export async function auditDeployment(
 
   const configResponse = await fetchChecked(fetchImpl, staticUrl + "/config.js");
   requireStatus(configResponse, [200], "Client configuration");
-  const configSource = await configResponse.text();
+  const configBytes = await readAsset(configResponse, "config.js");
+  const configSource = configBytes.toString("utf8");
   // Accept the shipped fallback or a direct assignment. Never execute remote JS.
   const assignment = configSource.split(/\r?\n/)
     .filter(line => !line.trimStart().startsWith("//"))
@@ -248,6 +346,10 @@ export async function auditDeployment(
     workerResponse.headers.get("cache-control") || "",
     ["no-cache", "no-store", "must-revalidate"],
     "Service worker Cache-Control",
+  );
+
+  await checkShellRelease(
+    staticUrl, apiUrl, fetchImpl, staticResponse, configResponse, configBytes, workerResponse,
   );
 
   const health = await fetchChecked(fetchImpl, apiUrl + "/healthz");
@@ -297,7 +399,7 @@ export async function auditDeployment(
   return [
     "static security and cache headers",
     "frontend API configuration",
-    "service-worker revalidation",
+    "service-worker revalidation and offline release integrity",
     "API liveness and SQLite readiness",
     "exact-origin CORS policy",
   ];
